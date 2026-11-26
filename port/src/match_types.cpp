@@ -13,6 +13,7 @@
 // display order; flag 2 at +0x3C marks the group's last row; a submenu finds
 // its rows by their parent node, +0x38). No file size limit applies.
 #include "big_roster.h"
+#include "stock_looks_page.h"
 #include "match_diag.h"
 #include "match_types.h"
 #include "anthology.h"
@@ -58,6 +59,7 @@
 #include "generated/default/svr2011_init.h"
 #include "free_cam.h"
 #include "crowd_fight.h"
+#include "caller_nv.h"
 #include "match_box.h"
 #include "match_record.h"
 #include "thread_cpu.h"
@@ -228,6 +230,12 @@ bool g_ge = false;  // the match set up is a Gauntlet Eliminator
 // the session's rule at its start (sub_828C48E8): there it's swapped too.
 uint32_t g_online_from = ~0u, g_online_to = ~0u;
 uint32_t g_setup_serial = 0;  // (match set-ups so far: the people builder's gauntlet line once per match)
+// The rule of the last match set-up (sub_828BD278's r4). Report 99ffde: from the menus the people are built
+// (sub_828BBEF0) while the live settings' rule (0x82E3DE00) still says 00 - it becomes the gauntlet 0x52 only as
+// the match loads - so SLOBBER KNOCKER's and GAUNTLET ELIMINATOR's fills, gated on the live rule, never ran
+// (2 people, the match over at the first fall). svrtest set the live rule itself, which hid it.
+uint32_t g_setup_rule = ~0u;
+bool GauntletNow(const uint8_t* base) { return base[0x82E3DE00] == kGauntlet || g_setup_rule == kGauntlet; }
 uint32_t g_ge_text[4] = {};
 
 // ELIMINATION: after NORMAL in TRIPLE THREAT (rule 0x0D) and FATAL-4-WAY
@@ -470,6 +478,19 @@ std::vector<uint8_t> WithRows(const uint8_t* table, uint32_t size) {
     }
 #endif
     out.insert(out.end(), rec, rec + kRec);
+    // CREATE MODES -> SUPERSTAR LOOKS (stock_looks_page.h) after CREATE A MOVE-SET (0xA043), the group's last: a
+    // copy of it (node id too, as REPORT A PROBLEM below), its own label; the page opens on choosing it (menu_hooks.cpp).
+    if (Rd32(rec) == 0xA043 && Rd32(rec + 0x18) == svr2011::kCreateModesGroup && (Rd32(rec + 0x3C) & 2)) {
+      uint8_t* prev = out.data() + out.size() - kRec;
+      std::vector<uint8_t> copy(prev, prev + kRec);
+      Wr32(copy.data() + 0x00, svr2011::kStockLooksLabel);
+      Wr32(copy.data() + 0x04, 0x05F5E0FF);  // (no description line)
+      Wr32(copy.data() + 0x40, 0);           // no NEW badge, not hidden
+      Wr32(prev + 0x3C, Rd32(prev + 0x3C) & ~2u);
+      out.insert(out.end(), copy.begin(), copy.end());
+      ++added;
+      continue;
+    }
     // MY WWE -> OPTIONS -> REPORT A PROBLEM (report_page.h) after WEAPONS, the group's last: a copy of it (its node
     // id too, as menu.pac's port rows - game_files.cpp; menu.pac has no room left for one more record).
     if (Rd32(rec) == kOptionsWeaponsLabel && Rd32(rec + 0x18) == kOptionsGroup && (Rd32(rec + 0x3C) & 2)) {
@@ -879,6 +900,7 @@ void RestoreRule(uint8_t* base) {
 // there, with g_free_roam: every room shown, a fight box around the whole
 // backstage, the backstage camera.
 constexpr uint32_t kStoryContext = 0x82E3C1F4;
+bool g_in_match_setup = false;  // (sub_827374A0 running: the Royal Rumble arena below)
 
 void ShapeRule(uint8_t* base, uint32_t rule, uint32_t like, bool select_only, int keep_own = 0) {
   const uint32_t rules = Rd32(base + kRules);
@@ -1345,6 +1367,7 @@ REX_HOOK_RAW(sub_827374A0) {
     svr2011::UseBackstageRow(use ? k : -1);
     g_pending_own_row = -1;
   }
+  g_setup_rule = rule;
   g_slobber = g_pending_slobber && rule == kGauntlet && !Rd32(base + kStoryContext);
   g_pending_slobber = false;
   g_roof = g_pending_roof && rule >= kCellFirst && rule <= kCellLast && !Rd32(base + kStoryContext);
@@ -1394,7 +1417,157 @@ REX_HOOK_RAW(sub_827374A0) {
     REXLOG_INFO("match types: WEAPONS EVERYWHERE - 6-man as a free-for-all (shaped like rule {:02X})", kSixFreeForAll);
   }
   ctx.r4.u64 = played;
+  g_in_match_setup = true;  // (the Royal Rumble's arena: the set-up keeps its own - the sub_828B5558 hook below)
   SVR2011_IMP(sub_827374A0)(ctx, base);  // (anthology.h)
+  g_in_match_setup = false;
+}
+
+// -- The Royal Rumble's arena (user, 21 Nov) --------------------------------
+//
+// A rule with RUL +36 = 4 allows only its RUL +40 arena (sub_828B5558(arena, rule)): the Rumbles 0x14-0x18 play
+// in arena 22 alone - their VS screen has no SELECT ARENA tab (CHANGE PARTICIPANTS in its place: the sub_82474C68
+// hook adds it back) and SELECT ARENA would list only 22 (sub_827323E8). For a Rumble in PLAY an arena a normal
+// match allows (rule 0's test: the select grid's tiles, so every arena mod too - each plays as its tile's base) is
+// allowed as well. The match set-up
+// (sub_827374A0 -> the allowed list -> one at random when there are more) keeps the game's test, so a Rumble
+// still starts in arena 22 until the player picks another. Not in WWE Universe or the story (their shows' own
+// arenas), nor the other forced-arena rules (chamber 20, backstage 78, 0x56 in 19). Test aid
+// SVR2011_TEST_RUMBLE_ARENA_OLD=1: the game's own test.
+namespace {
+bool RumbleArenaOld() {
+  static const bool old = std::getenv("SVR2011_TEST_RUMBLE_ARENA_OLD") != nullptr;
+  return old;
+}
+}  // namespace
+
+// The VS screen's tabs: sub_82474C68(screen, mask, selected) adds one per bit - 1 PLAY, 2 MATCH CREATOR, 4 SELECT
+// ARENA (greyed when sub_824742F8 finds the arena fixed), 8 CHANGE PARTICIPANTS, 16 SIMULATE - five at most. A
+// Rumble's screen gets 1 2 8 16; in PLAY (see sub_828B5558 below) it gets SELECT ARENA too, between MATCH CREATOR and
+// CHANGE PARTICIPANTS as the game orders them; its A (sub_8247AFC8, action 4) opens the game's arena select.
+REX_EXTERN(__imp__sub_82474C68);
+REX_HOOK_RAW(sub_82474C68) {
+  const uint32_t screen = ctx.r3.u32, mask = ctx.r4.u32;
+  const uint32_t match = screen ? Rd32(base + screen + 764) : 0;
+  const uint32_t rule = match ? Rd32(base + match) : ~0u;
+  const uint32_t row = svr2011::MainMenuRow();
+  if ((mask & 8) && !(mask & 4) && rule >= 0x14 && rule <= 0x18 && !RumbleArenaOld() && row != 1 && row != 2 &&
+      !Rd32(base + kStoryContext)) {
+    ctx.r4.u64 = mask | 4;
+    static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+    const uint32_t ms = Rd32(base + 0x82EDEB48);
+    if (log) REXLOG_INFO("match types: test - Rumble tab bar, the match screen's arena {} (live {})", ms ? Rd32(base + ms + 244) : ~0u, Rd32(base + 0x82E3DE40));
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 3) REXLOG_INFO("match types: the Royal Rumble ({:02X}) VS screen gets SELECT ARENA", rule);
+  }
+  __imp__sub_82474C68(ctx, base);
+}
+
+// SELECT ARENA's pick goes into the match set-up through sub_82734BC8(setup, arena, force): it returns without storing
+// it when the rule's RUL +36 is 4 (one fixed arena) - a Rumble's pick was dropped and 22 played. For a Rumble in PLAY
+// the record reads +36 1 (a normal match's: its allowed list) for that call only - the VS screen's SELECT ARENA
+// commit in sub_82479928 (lr 82479A10). (Its MATCH CREATOR branch, lr 82479B5C, puts back an arena kept at screen
+// +776 - stale for a Rumble: it played in 1 with no pick. Left refused, as before, so no pick = arena 22.)
+REX_EXTERN(__imp__sub_82734BC8);
+REX_HOOK_RAW(sub_82734BC8) {
+  constexpr uint32_t kSelectArenaCommit = 0x82479A10;
+  const uint32_t setup = ctx.r3.u32, arena = ctx.r4.u32;
+  uint32_t rec = 0;
+  if (setup && uint32_t(ctx.lr) == kSelectArenaCommit && !g_in_match_setup && !RumbleArenaOld()) {
+    const uint32_t entry = setup + Rd32(base + setup + 13520) * 1352;
+    const uint32_t rule = Rd32(base + entry), row = svr2011::MainMenuRow();
+    if (rule >= 0x14 && rule <= 0x18 && row != 1 && row != 2 && !Rd32(base + kStoryContext)) {
+      rec = Rd32(base + entry + 1348);
+      if (rec && Rd32(base + rec + 36) != 4) rec = 0;
+    }
+  }
+  if (rec) Wr32(base + rec + 36, 1);
+  __imp__sub_82734BC8(ctx, base);
+  if (rec) {
+    Wr32(base + rec + 36, 4);
+    REXLOG_INFO("match types: the Royal Rumble's arena picked in SELECT ARENA: {} (the set-up has {})", arena,
+                Rd32(base + setup + Rd32(base + setup + 13520) * 1352 + 84));
+  }
+}
+
+// (test aid, the same switch: the VS screen's A - sub_8247AFC8(screen + 28): its cursor (+44) and the tab actions at
+// screen +280.. (1 play, 2 ?, 4 SELECT ARENA - sub_8247AE78, 8 ?) - and SELECT ARENA's open, to see the Rumble's screen)
+REX_EXTERN(__imp__sub_8247AFC8);
+REX_HOOK_RAW(sub_8247AFC8) {
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  if (log) {
+    const uint32_t w = ctx.r3.u32, screen = w - 28;
+    std::string tabs;
+    for (uint32_t k = 0; k < 8; ++k) tabs += fmt::format(" {}", int32_t(Rd32(base + screen + 280 + k * 4)));
+    REXLOG_INFO("match types: test - VS screen A: screen {:08X} vtable {:08X} cursor {} tabs{} (rule {:02X})", screen,
+                Rd32(base + screen), Rd32(base + w + 44), tabs, base[0x82E3DE00]);
+  }
+  __imp__sub_8247AFC8(ctx, base);
+}
+REX_EXTERN(__imp__sub_8247AE78);
+REX_HOOK_RAW(sub_8247AE78) {
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  if (log) REXLOG_INFO("match types: test - SELECT ARENA opens from {:08X} (lr {:08X})", ctx.r3.u32, uint32_t(ctx.lr));
+  __imp__sub_8247AE78(ctx, base);
+}
+
+// (test aid, the same switch: the Rumble's entrant screen - two functions that read its entrant count, +13664)
+REX_EXTERN(__imp__sub_82474F68);
+REX_HOOK_RAW(sub_82474F68) {
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  static std::atomic<int> n{0};
+  if (log && n.fetch_add(1) < 6)
+    REXLOG_INFO("match types: test - sub_82474F68 r3 {:08X} (vtable {:08X}) r4 {:08X} r5 {:08X} lr {:08X}", ctx.r3.u32,
+                ctx.r3.u32 ? Rd32(base + ctx.r3.u32) : 0, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+  __imp__sub_82474F68(ctx, base);
+}
+REX_EXTERN(__imp__sub_82476C40);
+REX_HOOK_RAW(sub_82476C40) {
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  static std::atomic<int> n{0};
+  if (log && n.fetch_add(1) < 6)
+    REXLOG_INFO("match types: test - sub_82476C40 r3 {:08X} (vtable {:08X}) r4 {:08X} r5 {:08X} lr {:08X}", ctx.r3.u32,
+                ctx.r3.u32 ? Rd32(base + ctx.r3.u32) : 0, ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+  __imp__sub_82476C40(ctx, base);
+}
+
+// (test aid, the same switch: the VS screen's tab bar - sub_82478578(screen, r4): mode +760, the match +764 (rule at
+// +0), the tab count +276 and the tabs' label picks +300.. (0 PLAY, 1 MATCH CREATOR, 2 SELECT ARENA, 3 ?, 4 SIMULATE))
+REX_EXTERN(__imp__sub_82478578);
+REX_HOOK_RAW(sub_82478578) {
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  const uint32_t s = ctx.r3.u32, lr = uint32_t(ctx.lr);
+  __imp__sub_82478578(ctx, base);
+  static std::atomic<int> n{0};
+  if (log && s && n.fetch_add(1) < 12) {
+    const uint32_t m = Rd32(base + s + 764), count = Rd32(base + s + 276);
+    std::string tabs;
+    for (uint32_t k = 0; k < 8 && k < count + 2; ++k) tabs += fmt::format(" {}", int32_t(Rd32(base + s + 300 + k * 4)));
+    REXLOG_INFO("match types: test - VS tab bar {:08X} (vtable {:08X}) mode {} rule {} +352 {} count {} tabs{} lr {:08X}", s,
+                Rd32(base + s), int32_t(Rd32(base + s + 760)), m ? int32_t(Rd32(base + m)) : -1, Rd32(base + s + 352), count,
+                tabs, lr);
+  }
+}
+
+REX_EXTERN(__imp__sub_828B5558);
+REX_HOOK_RAW(sub_828B5558) {
+  const uint32_t arena = ctx.r3.u32, rule = ctx.r4.u32, lr = uint32_t(ctx.lr);
+  __imp__sub_828B5558(ctx, base);
+  // (test aid SVR2011_TEST_RUMBLE_ARENA_LOG=1: the first 200 checks - rule, arena, caller, the game's answer)
+  static const bool log = std::getenv("SVR2011_TEST_RUMBLE_ARENA_LOG") != nullptr;
+  static std::atomic<int> logged{0}, logged_other{0};
+  if (log && (lr == 0x82732444 ? logged.fetch_add(1) < 200 : logged_other.fetch_add(1) < 60))
+    REXLOG_INFO("match types: test - arena check rule {:02X} arena {} lr {:08X} -> {} (main row {}, set-up {})", rule, arena, lr,
+                ctx.r3.u32, svr2011::MainMenuRow(), g_in_match_setup);
+  if (ctx.r3.u32 || rule < 0x14 || rule > 0x18 || g_in_match_setup || RumbleArenaOld()) return;
+  const uint32_t row = svr2011::MainMenuRow();
+  if (row == 1 || row == 2 || Rd32(base + kStoryContext)) return;
+  PPCContext c = ctx;
+  c.r3.u64 = arena, c.r4.u64 = 0, c.lr = lr;
+  __imp__sub_828B5558(c, base);
+  ctx.r3.u64 = c.r3.u32 ? 1 : 0;
+  static std::atomic<int> told{0};
+  if (ctx.r3.u32 && told.fetch_add(1) < 3)
+    REXLOG_INFO("match types: the Royal Rumble ({:02X}) may play in arena {} too (lr {:08X})", rule, arena, lr);
 }
 
 // -- Lumberjack outside Road to WrestleMania ------------------------------
@@ -1552,6 +1725,31 @@ void FillRandomSlots(uint8_t* base, uint32_t match, uint32_t count, uint8_t team
 
 }  // namespace
 
+// Which screen sets the live rule back to 00 (report 99ffde: players' Slobber Knocker / Gauntlet Eliminator reached
+// the people build with live rule 00). sub_82760E40 - the only store of rule 0 to the live block's +0 outside the
+// backstage reset - sets rule 0 (25 when the arena is 78) and defaults at +267/+277/+278/+279/+10416; it is reached
+// as a tail call of the virtual method sub_82761110(obj), so lr is that method's caller. Log only: lr, the back chain,
+// r3 and its vtable, the live rule and arena before and after. The first 40 calls, then every 100th.
+REX_EXTERN(__imp__sub_82760E40);
+REX_HOOK_RAW(sub_82760E40) {
+  const uint32_t lr = uint32_t(ctx.lr), obj = ctx.r3.u32, sp = ctx.r1.u32;
+  const uint8_t rule = base[0x82E3DE00], arena = base[0x82E3DE00 + 64];
+  std::string chain;
+  for (uint32_t s = sp, i = 0; i < 4 && s >= 0x70000000u && s < 0x80000000u && svr2011::GuestReadable(s); ++i) {
+    const uint32_t prev = Rd32(base + s);
+    if (prev <= s || prev - s > 0x10000 || !svr2011::GuestReadable(prev - 8)) break;
+    chain += fmt::format(" {:08X}", Rd32(base + prev - 8));
+    s = prev;
+  }
+  const uint32_t vt = obj >= 0x40000000u && svr2011::GuestReadable(obj) ? Rd32(base + obj) : 0;
+  __imp__sub_82760E40(ctx, base);
+  static std::atomic<int> n{0};
+  if (const int k = ++n; k <= 40 || k % 100 == 0)
+    REXLOG_INFO("match types: live settings reset (sub_82760E40, {}): lr {:08X} (back chain{}), r3 {:08X} vtable {:08X} "
+                "- rule {:02X} -> {:02X}, arena {} -> {}", k, lr, chain.empty() ? " -" : chain, obj, vt, rule,
+                base[0x82E3DE00], arena, base[0x82E3DE00 + 64]);
+}
+
 REX_EXTERN(__imp__sub_828BBEF0);
 REX_HOOK_RAW(sub_828BBEF0) {
   if (std::getenv("SVR2011_TEST_PEOPLE")) {  // (test aid: the match's slots 0-5, 64 bytes each)
@@ -1562,35 +1760,48 @@ REX_HOOK_RAW(sub_828BBEF0) {
       REXLOG_INFO("[svr2011] people: match {:08X} slot {} (from -8):{}", ctx.r3.u32, i, hex);
     }
   }
+  // (test aid SVR2011_TEST_LIVE_RULE_00=1: the live rule reads 00 here, as the players' did in report 99ffde - the
+  // game sets it again as the match loads)
+  if (static const bool zero = std::getenv("SVR2011_TEST_LIVE_RULE_00") != nullptr; zero && base[0x82E3DE00] == kGauntlet)
+    base[0x82E3DE00] = 0;
+  // (report 99ffde: the live rule 00 here, with a SLOBBER KNOCKER / GAUNTLET ELIMINATOR set-up - the gauntlet 0x52
+  // again, as on the menus' usual way, so our fill AND the game's own people builder (run below) build the waiting
+  // ones as the gauntlet's; with 00 an opponent came in and froze, the match never ended)
+  if ((g_slobber || g_ge) && g_setup_rule == kGauntlet && base[0x82E3DE00] != kGauntlet && !Rd32(base + kStoryContext) &&
+      ctx.r3.u32 && g_online_to != kGauntlet) {
+    REXLOG_INFO("match types: the live rule was {:02X} as the people are built - set to the gauntlet {:02X} (report 99ffde)",
+                base[0x82E3DE00], kGauntlet);
+    base[0x82E3DE00] = uint8_t(kGauntlet);
+  }
   if (base[0x82E3DE00] == kLumberjack && !Rd32(base + kStoryContext) && ctx.r3.u32) {
     FillLumberjackSlots(base, ctx.r3.u32);
   }
   // (report 6d63a6: SLOBBER KNOCKER with nobody waiting - 2 people, the match over at the first fall - with no fill
   // line logged. Once per match set-up, when a gauntlet row is on or the live rule is the gauntlet: what this
   // hook's conditions saw and slots 2-5's picks, +8 - 51200 empty)
-  if (static uint32_t told = ~0u; told != g_setup_serial && (g_slobber || g_ge || base[0x82E3DE00] == kGauntlet)) {
+  if (static uint32_t told = ~0u; told != g_setup_serial && (g_slobber || g_ge || GauntletNow(base))) {
     told = g_setup_serial;
     std::string picks;
     for (uint32_t i = 2; ctx.r3.u32 && i < 6; ++i)
       picks += fmt::format(" {}", Rd32(base + ctx.r3.u32 + kSlots + i * kSlotSize + 8));
     REXLOG_INFO("match types: people built - slobber {} g. eliminator {} live rule {:02X} online to {:02X} story {:08X} "
-                "match {:08X} chosen {} from {:08X}; slots 2-5:{}",
-                g_slobber, g_ge, base[0x82E3DE00], g_online_to & 0xFF, Rd32(base + kStoryContext), ctx.r3.u32,
+                "set-up rule {:02X} match {:08X} chosen {} from {:08X}; slots 2-5:{}",
+                g_slobber, g_ge, base[0x82E3DE00], g_online_to & 0xFF, Rd32(base + kStoryContext), g_setup_rule & 0xFF, ctx.r3.u32,
                 g_lumberjacks_chosen, uint32_t(ctx.lr), picks);
   }
-  if (g_slobber && g_online_to != kGauntlet && base[0x82E3DE00] == kGauntlet && ctx.r3.u32) {  // (the 2 waiting opponents; online: the lobby's)
+  if (g_slobber && g_online_to != kGauntlet && GauntletNow(base) && ctx.r3.u32) {  // (the 2 waiting opponents; online: the lobby's)
     if (const uint32_t rules = Rd32(base + kRules))
       for (int i = 2; i < kSlobberPeople; ++i) base[rules + kGauntlet * kRuleSize + 2 + i * 3 + 2] = 3;
     FillRandomSlots(base, ctx.r3.u32, kSlobberPeople - 2, 1, 3, "slobber knocker opponents");
     for (uint32_t i = kSlobberPeople; i < 6; ++i) Wr32(base + ctx.r3.u32 + kSlots + i * kSlotSize + 8, 51200);
   }
-  if (g_ge && base[0x82E3DE00] == kGauntlet && ctx.r3.u32) {  // (the 4 entrants: random, each his own team)
+  if (g_ge && GauntletNow(base) && ctx.r3.u32) {  // (the 4 entrants: random, each his own team)
     if (const uint32_t rules = Rd32(base + kRules))
       for (int i = 2; i < kGePeople; ++i) base[rules + kGauntlet * kRuleSize + 2 + i * 3 + 2] = 3;
     FillRandomSlots(base, ctx.r3.u32, kGePeople - 2, 2, 3, "gauntlet eliminator entrants");
     for (uint32_t i = 2; i < uint32_t(kGePeople); ++i) base[ctx.r3.u32 + kSlots + i * kSlotSize + 5] = uint8_t(i);
   }
-  svr2011::MysteryOpponentFill(base, ctx.r3.u32);  // (mystery_opponent.h)
+  svr2011::MysteryOpponentFill(ctx, base, ctx.r3.u32);  // (mystery_opponent.h)
   __imp__sub_828BBEF0(ctx, base);
 }
 
@@ -1624,8 +1835,12 @@ REX_HOOK_RAW(sub_828BD278) {
   __imp__sub_828BD278(ctx, base);
 }
 
+namespace svr2011 {
+void RtwmBrawlPad(PPCContext& ctx);  // (rtwm_streak.cpp: a walk's brawl - the Streak's mod gets the player's pad)
+}
 REX_EXTERN(__imp__sub_828BB290);
 REX_HOOK_RAW(sub_828BB290) {
+  svr2011::RtwmBrawlPad(ctx);
   const uint32_t match = ctx.r3.u32;
   __imp__sub_828BB290(ctx, base);
   if (g_ge && g_online_to == kGauntlet && match) {
@@ -1833,6 +2048,32 @@ REX_HOOK_RAW(sub_82227150) {
     }
   }
   const uint32_t view = ctx.r3.u32, eye = ctx.r4.u32, dir = ctx.r5.u32;
+  // Test aid: SVR2011_TEST_CAM_FREEZE=<s>,<for s> - from that second of the match the scene's eye and direction stay
+  // where they were (a camera that stopped while the match goes on: report ec87bf, the box's detector)
+  if (static const char* freeze = std::getenv("SVR2011_TEST_CAM_FREEZE"); freeze && view == 0x82E3CC00 && eye && dir) {
+    static float at = -1, len = 0, kept[6];
+    static bool have = false;
+    if (at < 0) std::sscanf(freeze, "%f,%f", &at, &len);
+    const float sec = Rd32(base + 0x82E3CD0C) / 60.0f;
+    if (sec >= at && sec < at + len) {
+      if (!have) {
+        for (uint32_t k = 0; k < 3; ++k) kept[k] = RdF(base + eye + 4 * k), kept[3 + k] = RdF(base + dir + 4 * k);
+        have = true;
+        REXLOG_INFO("[svr2011] test: the camera stays here for {} s", len);
+      }
+      for (uint32_t k = 0; k < 3; ++k) WrF(base + eye + 4 * k, kept[k]), WrF(base + dir + 4 * k, kept[3 + k]);
+    }
+  }
+  // (the black box notes who built the scene's view and the match camera object, the builder's r31: report ec87bf -
+  // on the Switch r31 is a local of the recompiled caller with no hand-over at this call, so no camera object there)
+  if (view == 0x82E3CC00 && eye) {
+#ifdef __SWITCH__
+    const uint32_t camera_object = 0;
+#else
+    const uint32_t camera_object = SVR_CALLER_NV(ctx, r31);
+#endif
+    svr2011::MatchBoxCameraView(uint32_t(ctx.lr), camera_object, RdF(base + eye), RdF(base + eye + 4), RdF(base + eye + 8));
+  }
   svr2011::MatchCameraBefore(base, uint32_t(ctx.lr), view, eye, dir);  // (MATCH CAMERA: free_cam.h)
   __imp__sub_82227150(ctx, base);
   svr2011::MatchCameraAfter(base);
@@ -3259,8 +3500,11 @@ void ApplyWeapons(uint8_t* base) {
       r[27] = w.model;
     }
   }
-  for (uint32_t i = 0; i < n; ++i)  // (the chosen weapons lie about in place of the game's: OPTIONS -> WEAPONS)
-    base[records + i * 28 + 27] = uint8_t(svr2011::ExtremeWeaponsPlacedModel(int(i), TestPlacedModel(i, list[i].model)));
+  // (the chosen weapons lie about in place of the game's: OPTIONS -> WEAPONS. Not in the cell: TABLES & LADDERS
+  // keeps its tables and ladders - report 59e547)
+  for (uint32_t i = 0; i < n; ++i)
+    base[records + i * 28 + 27] = uint8_t(cell ? TestPlacedModel(i, list[i].model)
+                                               : svr2011::ExtremeWeaponsPlacedModel(int(i), TestPlacedModel(i, list[i].model)));
   g_swapped = {entry, Rd32(base + entry), Rd32(base + entry + 4), lent, lent ? kExtremeFirst : 0};
   Wr32(base + entry, n);
   Wr32(base + entry + 4, records);
@@ -3394,12 +3638,56 @@ REX_HOOK_RAW(sub_8227B938) {
   RestoreWeapons(base);
 }
 
+// A rule's tables as they are made (sub_8227B938, its list's loop): sub_828B4BD8 says whether the rule is a table
+// one (TABLES, TLC, ... and one arena); in any other, every other table of the list is made as model 9 instead. The
+// cell's list is ours and model 9 isn't in its load list - its maker made nothing and HELL IN A CELL: TABLES &
+// LADDERS had one table of its two (report 59e547). For the cell's tables: a table rule.
+REX_EXTERN(__imp__sub_828B4BD8);
+REX_HOOK_RAW(sub_828B4BD8) {
+  if (uint32_t(ctx.lr) == 0x8227BAC8 && g_swapped.entry) {
+    if (const uint32_t rule = base[0x82E3DE00]; rule >= kCellFirst && rule <= kCellLast) {
+      ctx.r3.u64 = 1;
+      return;
+    }
+  }
+  __imp__sub_828B4BD8(ctx, base);
+}
+
+// TITLE BELT AT RINGSIDE (suggestion 8fa6bd): in a title match - a person's staked title, the match slot's +36 (the
+// setup's person title, sub_828BA010; 255 none) - the title belt weapon (bgEtc WPON model 15, a stock weapon) lies by
+// the timekeeper's bell (model 3 at -51, -74), picked up as any other. Its model joins the match's weapon load list
+// through the game's own appender (sub_823010F0, as a backstage row's weapons do): one more model (13). Offline only
+// (online both games leave it out). Test aid SVR2011_TEST_BELT_WEAPON=1: every match counts as a title match.
+REXCVAR_DEFINE_BOOL(title_belt_weapon, true, "Gameplay",
+                    "Title matches: a title belt lies by the ringside bell - a weapon to pick up (offline matches)");
+namespace {
+constexpr int kBeltModel = 15;
+bool g_belt_loaded = false;  // (this load's list has the belt)
+bool TitleMatchNow(uint8_t* base) {
+  if (!REXCVAR_GET(title_belt_weapon) || svr2011::P2POnlineMode() || svr2011::P2PMatchLobby().in) return false;
+  static const bool test = std::getenv("SVR2011_TEST_BELT_WEAPON") != nullptr;
+  if (test) return true;
+  const uint32_t match = Rd32(base + 0x82EDEB48);
+  if (!match) return false;
+  for (uint32_t i = 0; i < 6; ++i) {
+    const uint8_t* slot = base + match + kSlots + i * kSlotSize;
+    if (Rd32(slot + 8) != 51200 && slot[36] != 255) return true;
+  }
+  return false;
+}
+}  // namespace
+
 // ... and put in place at the start: sub_8227D130(weapons).
 REX_EXTERN(__imp__sub_8227D130);
 REX_HOOK_RAW(sub_8227D130) {
   ApplyWeapons(base);
   AddCrowdWeapons(base);
   __imp__sub_8227D130(ctx, base);
+  if (g_belt_loaded && TitleMatchNow(base)) {  // (the title belt by the bell)
+    const uint32_t made = svr2011::SpawnWeapon(ctx, base, kBeltModel, -40.0f, -77.0f, false);
+    REXLOG_INFO("match types: title match - the title belt (model {}) by the bell: {}", kBeltModel,
+                made ? fmt::format("object {:08X}", made) : std::string("not made"));
+  }
   svr2011::ExtremeWeaponsPlaced(base, g_memory);  // (the stock under the ring: the chosen weapons - weapons_page.h)
   RestoreCrowdWeapons(base);
   RestoreWeapons(base);
@@ -3677,6 +3965,17 @@ REX_HOOK_RAW(sub_82301148) {
       if (*p) ++p;
     }
     REXLOG_INFO("match types: test - the weapon load list has {} entries", Rd32(base + list));
+  }
+  // (a title match: the title belt weapon's model - TitleMatchNow above)
+  g_belt_loaded = false;
+  if (list && TitleMatchNow(base) && int32_t(Rd32(base + list)) < 47) {
+    const auto saved = ctx;
+    ctx.r3.u64 = list;
+    ctx.r4.u64 = uint32_t(kBeltModel);
+    sub_823010F0(ctx, base);
+    ctx = saved;
+    g_belt_loaded = true;
+    REXLOG_INFO("match types: title match - the title belt (model {}) loads", kBeltModel);
   }
   // (for reports: each load's list - a longer one than the game's crashed loads)
   if (list) REXLOG_INFO("match types: the weapon load list has {} models (rule {:02X})", Rd32(base + list), base[0x82E3DE00]);

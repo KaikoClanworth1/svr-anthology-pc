@@ -11,13 +11,16 @@
 #include "frame_rate.h"
 #include "free_cam.h"
 #include "graphics_page.h"
+#include "universe_edit.h"
 #include "platform.h"
 #include "cpu_difficulty.h"
+#include "cpu_smart.h"
 #include "crowd_off.h"
 #include "display_modes.h"
 #include "arena_lights.h"
 #include "port_map.h"
 #include "backgrounds_page.h"
+#include "stock_looks_page.h"
 #include "report_page.h"
 #include "weapons_page.h"
 #include "mystery_opponent.h"
@@ -130,13 +133,21 @@ enum Row {
   kMatFix,                                                       // GRAPHICS (after ARENA BRIGHTNESS)
   kVsStyle,                                                      // GRAPHICS (after RING MAT: vs_styles.h)
   kCpuPreset, kCpuReversal, kCpuRates, kCpuDamage, kCpuPin, kCpuMomentum,  // CPU (cpu_difficulty.h)
+  kLightBeams,                                                   // ADV. GRAPHICS (after SHADOW QUALITY)
+  kInfiniteFinishers,                                            // CPU (last: infinite_finishers.cpp)
+  kTitleBeltWeapon,                                              // CPU (after it: match_types.cpp, suggestion 8fa6bd)
+  kUnlockAll, kFastLoads, kMute, kControllerApi, kAudioOutput,   // GAME (the launcher's settings, in game too)
+  kAiPreset, kAiAggression, kAiMoves, kAiFinishers, kAiPins, kAiKickouts, kAiWeapons, kAiRingout, kAiReads,  // CPU (cpu_smart.h)
+  kPinBar,                                                       // CPU (after REVERSAL WINDOW: cpu_smart.h, report 0b9b1a)
+  kExtraUniverse,                                                // GAME (after FASTER LOADING SCREENS: extra_universe.h)
 };
 // FRAME RATE (frame_rate.h): the choices.
 constexpr int kFrameRates[] = {30, 60};
 
 // ADV. GRAPHICS -> CROWD DENSITY.
-constexpr const char* kLevelNames[] = {"LOW", "MED", "HIGH"};
-constexpr const char* kCrowdValues[] = {"off", "medium", "on"};
+constexpr const char* kLevelNames[] = {"LOW", "QUARTER", "MED", "HIGH"};
+constexpr const char* kCrowdValues[] = {"off", "quarter", "medium", "on"};
+constexpr int kCrowdLevels = 4;
 
 // ADV. GRAPHICS -> PRESET: sets these rows, all in one go. The page shows the one that matches them, else CUSTOM.
 // Which device: only the presets that fit it are offered.
@@ -144,7 +155,7 @@ enum PresetDevice { kPresetAndroid, kPresetSwitch, kPresetDeck, kPresetPc };
 struct Preset {
   const char* name;
   PresetDevice device;
-  int crowd;           // (0 LOW, 1 MED, 2 HIGH)
+  int crowd;           // (0 LOW, 1 QUARTER, 2 MED, 3 HIGH)
   int shadows;        // (SHADOW QUALITY: 0 OFF, 1 LOW, 2 MED, 3 HIGH)
   bool effects;        // (EFFECT DETAIL HIGH)
   int textures;        // (kTextureQualities)
@@ -155,12 +166,12 @@ struct Preset {
 constexpr int kScale360 = 1, kScale720 = 3, kScale1080 = 5, kScale1440 = 6;
 constexpr Preset kPresets[] = {
     {"MALI", kPresetAndroid, 0, 0, false, 2, kScale360, 1, 0},
-    {"SNAPDRAGON", kPresetAndroid, 2, 3, false, 0, kScale720, 1, 1},
-    {"SWITCH", kPresetSwitch, 2, 3, false, 2, kScale720, 1, 0},
-    {"STEAM DECK", kPresetDeck, 2, 3, false, 0, kScale720, 1, 1},
-    {"LOW END PC", kPresetPc, 1, 3, false, 1, kScale720, 1, 1},
-    {"MEDIUM END PC", kPresetPc, 2, 3, false, 0, kScale1080, 1, 1},
-    {"HIGH END PC", kPresetPc, 2, 3, true, 0, kScale1440, 2, 1},
+    {"SNAPDRAGON", kPresetAndroid, 3, 3, false, 0, kScale720, 1, 1},
+    {"SWITCH", kPresetSwitch, 3, 3, false, 2, kScale720, 1, 0},
+    {"STEAM DECK", kPresetDeck, 3, 3, false, 0, kScale720, 1, 1},
+    {"LOW END PC", kPresetPc, 2, 3, false, 1, kScale720, 1, 1},
+    {"MEDIUM END PC", kPresetPc, 3, 3, false, 0, kScale1080, 1, 1},
+    {"HIGH END PC", kPresetPc, 3, 3, true, 0, kScale1440, 2, 1},
 };
 bool PresetFits(const Preset& p) {
 #if defined(__SWITCH__)
@@ -172,8 +183,8 @@ bool PresetFits(const Preset& p) {
 #endif
 }
 constexpr int kNumFrameRates = 2;
-enum Tab { kDisplayTab, kGraphicsTab, kAdvancedTab, kCpuTab, kTabs };
-const char* kTabNames[kTabs] = {"DISPLAY", "GRAPHICS", "ADV. GRAPHICS", "CPU"};
+enum Tab { kDisplayTab, kGraphicsTab, kAdvancedTab, kCpuTab, kGameTab, kTabs };
+const char* kTabNames[kTabs] = {"DISPLAY", "GRAPHICS", "ADV. GRAPHICS", "CPU", "GAME"};
 #if defined(__ANDROID__)
 // (the phone: the window is the screen - no window size or mode)
 // (no RENDERER row: the phone draws natively on Vulkan, its only graphics API)
@@ -183,11 +194,27 @@ const std::vector<Row> kTabRowsAll[kTabs] = {{kResolution, kDisplay, kFrameRate,
                                               kReplays, kCpuPriority, kFastStart, kCawLimits},
 #endif
                                              {kRenderScale, kAntiAliasing, kUpscaling, kTextureQuality, kArenaBrightness, kMatFix, kVsStyle, kWide, kCutsceneFps},
-                                             {kPreset, kCrowd, kShadows, kEffects, kDof, kMotionBlur, kSoft, kPrepare},
-                                             {kCpuPreset, kCpuReversal, kCpuRates, kCpuDamage, kCpuPin, kCpuMomentum}};
+                                             {kPreset, kCrowd, kShadows, kLightBeams, kEffects, kDof, kMotionBlur, kSoft, kPrepare},
+                                             {kCpuPreset, kCpuReversal, kCpuRates, kCpuDamage, kCpuPin, kPinBar, kCpuMomentum, kAiPreset, kAiAggression, kAiMoves,
+                                              kAiFinishers, kAiPins, kAiKickouts, kAiWeapons, kAiRingout, kAiReads, kInfiniteFinishers,
+                                              kTitleBeltWeapon},
+// GAME: the PC launcher's other settings (same toml keys and values: svr2011_launcher.c settings_save); the two
+// APIs are Windows only (XInput, XAudio2).
+#if defined(_WIN32)
+                                             {kUnlockAll, kFastLoads, kExtraUniverse, kMute, kControllerApi, kAudioOutput}};
+#else
+                                             {kUnlockAll, kFastLoads, kExtraUniverse, kMute}};
+#endif
+// EXTRA UNIVERSE MODE as chosen on the page in this run (-1: not changed; the cvar keeps the start's value).
+int g_extra_universe_saved = -1;
 // SHADOWS: only with the renderer's native_shadows setting.
 bool HasShadows() {
   static const bool has = !rex::cvar::GetFlagByName("native_shadows").empty();
+  return has;
+}
+// LIGHT BEAMS: only with the renderer's native_light_beams setting.
+bool HasLightBeams() {
+  static const bool has = !rex::cvar::GetFlagByName("native_light_beams").empty();
   return has;
 }
 const std::vector<Row>& TabRows(int tab) {
@@ -195,7 +222,7 @@ const std::vector<Row>& TabRows(int tab) {
     std::array<std::vector<Row>, kTabs> r;
     for (int t = 0; t < kTabs; ++t)
       for (Row id : kTabRowsAll[t])
-        if ((id != kShadows || HasShadows()) && (id != kVsStyle || !svr2011::VsStyles().empty()))
+        if ((id != kShadows || HasShadows()) && (id != kLightBeams || HasLightBeams()) && (id != kVsStyle || !svr2011::VsStyles().empty()))
           r[t].push_back(id);
     return r;
   }();
@@ -512,10 +539,21 @@ class GraphicsPage final : public rex::ui::ImGuiDialog {
   bool touch_ = false;  // the on-screen controller
   bool wide_ = true;    // matches as wide as the screen
   bool dof_ = true, blur_ = true, soft_ = false, replays_ = true;  // depth of field, motion blur (post_effects.cpp)
+  bool beams_ = true;  // LIGHT BEAMS (native_light_beams)
+  bool infinite_finishers_ = false;  // INFINITE FINISHERS (infinite_finishers)
+  bool title_belt_weapon_ = true;    // TITLE BELT AT RINGSIDE (title_belt_weapon)
+  // GAME: EVERYTHING UNLOCKED (unlock_everything, read at the start), FASTER LOADING SCREENS (fast_loads), MUTE
+  // (audio_mute: every buffer), CONTROLLER API (input_backend: 0 XInput, 1 SDL) and AUDIO OUTPUT (audio_backend:
+  // 0 XAudio2, 1 SDL) - those two chosen when the game starts.
+  bool unlock_all_ = true, unlock_all_at_start_ = true, fast_loads_ = false, mute_ = false;
+  // EXTRA UNIVERSE MODE (extra_universe): saved only - the mode's hooks are set up when the game starts, so the
+  // cvar is not changed in a running game (half the mode on would be worse than either).
+  bool extra_universe_ = false, extra_universe_at_start_ = false;
+  int pad_api_ = 0, pad_api_at_start_ = 0, audio_api_ = 0, audio_api_at_start_ = 0;
   bool caw_no_limits_ = true;  // CAW LIMITS: OFF (the port's) / STOCK (caw_limits.cpp)
   int fast_start_ = 0;  // FAST START (fast_start.h): bit 0 skip_intros, bit 1 skip_training
   bool prepare_ = true;  // the known pipelines built ahead in the menus
-  int crowd_ = 2, crowd_at_start_ = 2;  // arena_crowd: 0 LOW, 1 MED, 2 HIGH (read when the game starts)
+  int crowd_ = 3, crowd_at_start_ = 3;  // arena_crowd: 0 LOW, 1 QUARTER, 2 MED, 3 HIGH (read when the game starts)
   int shadows_ = 3;  // SHADOW QUALITY: 0 OFF (native_shadows false), 1-3 LOW / MED / HIGH (native_shadow_size)
   const Preset* CurrentPreset() const;
   void ApplyPreset(const Preset& p);
@@ -530,6 +568,12 @@ class GraphicsPage final : public rex::ui::ImGuiDialog {
   bool ping_ = true;
   bool router_port_ = true;
   svr2011::CpuTuning cpu_;  // (the CPU tab)
+  svr2011::SmartTuning ai_;  // (its AI rows: cpu_smart.h)
+  int pin_bar_ = 0;          // (PIN BAR BY DAMAGE: cpu_smart.h)
+  int& AiLever(int row) {
+    int* const v[] = {&ai_.aggression, &ai_.moves, &ai_.finishers, &ai_.pins, &ai_.kickouts, &ai_.weapons, &ai_.ringout, &ai_.reads};
+    return *v[std::clamp(row - int(kAiAggression), 0, 7)];
+  }
   int perf_ = 1, corner_ = 0;  // (PERFORMANCE: 0 off, 1 the frame rate, 2 everything; its corner)
   bool vsync_ = true, native_ = true, full_speed_ = true;
   bool high_priority_ = false;  // (process_priority 1: above normal, perf_hooks.cpp)
@@ -642,9 +686,28 @@ void GraphicsPage::Load() {
   ping_ = rex::cvar::Query<bool>("show_ping");
   router_port_ = rex::cvar::Query<bool>("p2p_port_mapping");
   cpu_ = svr2011::LocalCpuTuning();
+  ai_ = svr2011::LocalSmartTuning();
+  pin_bar_ = svr2011::LocalPinBar();
   touch_ = rex::cvar::Query<bool>("touch_controls");
   wide_ = rex::cvar::Query<bool>("native_widescreen");
   dof_ = rex::cvar::Query<bool>("depth_of_field");
+  beams_ = !HasLightBeams() || rex::cvar::Query<bool>("native_light_beams");
+  infinite_finishers_ = rex::cvar::Query<bool>("infinite_finishers");
+  title_belt_weapon_ = rex::cvar::Query<bool>("title_belt_weapon");
+  {
+    unlock_all_ = rex::cvar::Query<bool>("unlock_everything");
+    fast_loads_ = rex::cvar::Query<bool>("fast_loads");
+    mute_ = rex::cvar::Query<bool>("audio_mute");
+    pad_api_ = rex::cvar::Query<std::string>("input_backend") == "sdl" ? 1 : 0;
+    audio_api_ = rex::cvar::Query<std::string>("audio_backend") == "sdl" ? 1 : 0;
+    static const bool unlock_at = unlock_all_;  // (what this run started with)
+    static const int pad_at = pad_api_, audio_at = audio_api_;
+    unlock_all_at_start_ = unlock_at, pad_api_at_start_ = pad_at, audio_api_at_start_ = audio_at;
+    // (the cvar stays as this start had it: the saved choice lives in g_extra_universe_saved until the next start)
+    static const bool universe_at = rex::cvar::Query<bool>("extra_universe");
+    extra_universe_at_start_ = universe_at;
+    extra_universe_ = g_extra_universe_saved < 0 ? universe_at : g_extra_universe_saved != 0;
+  }
   blur_ = rex::cvar::Query<bool>("motion_blur");
   soft_ = rex::cvar::Query<bool>("soft_filter");
   replays_ = rex::cvar::Query<bool>("replays");
@@ -653,11 +716,15 @@ void GraphicsPage::Load() {
   prepare_ = rex::cvar::Query<bool>("native_prepare_pipelines");
   {
     const std::string c = rex::cvar::Query<std::string>("arena_crowd");
-    crowd_ = c == "on"       ? 2
-             : c == "medium" ? 1
-             : c == "off"    ? 0
-                             : svr2011::crowd::Level();  // (auto: what this run chose at the start)
-    static const bool at_start = crowd_;
+    const int level = svr2011::crowd::Level();  // (auto: what this run chose at the start)
+    crowd_ = c == "on"        ? 3
+             : c == "medium"  ? 2
+             : c == "quarter" ? 1
+             : c == "off"     ? 0
+             : level == 2     ? 3
+             : level == 1     ? (svr2011::crowd::Quarter() ? 1 : 2)
+                              : 0;
+    static const int at_start = crowd_;
     crowd_at_start_ = at_start;
   }
   {
@@ -728,9 +795,11 @@ void GraphicsPage::Change(int row, int dir) {
       break;
     }
     case kCrowd:  // (the arenas' crowd-less copies are chosen when the game starts: crowd_off.h)
-      crowd_ = (crowd_ + dir + 3) % 3;
+      crowd_ = (crowd_ + dir + kCrowdLevels) % kCrowdLevels;
       rex::cvar::SetFlagByName("arena_crowd", kCrowdValues[crowd_]);
       SaveSetting("arena_crowd", std::string("\"") + kCrowdValues[crowd_] + "\"");
+      REXLOG_INFO("[svr2011] graphics: CROWD DENSITY {} (arena_crowd {}; {})", kLevelNames[crowd_], kCrowdValues[crowd_],
+                  crowd_ == crowd_at_start_ ? "as this start" : "at the next start");
       break;
     case kPreset: {
       const int n = int(std::size(kPresets));
@@ -838,6 +907,61 @@ void GraphicsPage::Change(int row, int dir) {
       language_ = (language_ + dir + kNumLanguages) % kNumLanguages;
       SaveSetting("user_language", std::to_string(kLanguages[language_].id));
       break;
+    case kInfiniteFinishers:
+      infinite_finishers_ = !infinite_finishers_;
+      rex::cvar::SetFlagByName("infinite_finishers", infinite_finishers_ ? "true" : "false");
+      SaveSetting("infinite_finishers", infinite_finishers_ ? "true" : "false");
+      break;
+    case kTitleBeltWeapon:
+      title_belt_weapon_ = !title_belt_weapon_;
+      rex::cvar::SetFlagByName("title_belt_weapon", title_belt_weapon_ ? "true" : "false");
+      SaveSetting("title_belt_weapon", title_belt_weapon_ ? "true" : "false");
+      break;
+    // GAME: as the launcher writes them. The cvars are set now (the next start reads them from the toml);
+    // EVERYTHING UNLOCKED and the two APIs take effect at the next start, the others at once.
+    case kUnlockAll:
+      unlock_all_ = !unlock_all_;
+      rex::cvar::SetFlagByName("unlock_everything", unlock_all_ ? "true" : "false");
+      SaveSetting("unlock_everything", unlock_all_ ? "true" : "false");
+      REXLOG_INFO("[svr2011] options: EVERYTHING UNLOCKED {} ({})", unlock_all_ ? "ON" : "OFF",
+                  unlock_all_ == unlock_all_at_start_ ? "as this start" : "at the next start");
+      break;
+    case kFastLoads:
+      fast_loads_ = !fast_loads_;
+      rex::cvar::SetFlagByName("fast_loads", fast_loads_ ? "true" : "false");
+      SaveSetting("fast_loads", fast_loads_ ? "true" : "false");
+      REXLOG_INFO("[svr2011] options: FASTER LOADING SCREENS {}", fast_loads_ ? "ON" : "OFF");
+      break;
+    case kExtraUniverse:  // (saved for the next start only: see extra_universe_)
+      extra_universe_ = !extra_universe_;
+      g_extra_universe_saved = extra_universe_ ? 1 : 0;
+      SaveSetting("extra_universe", extra_universe_ ? "true" : "false");
+      REXLOG_INFO("[svr2011] options: EXTRA UNIVERSE MODE {} ({})", extra_universe_ ? "ON" : "OFF",
+                  extra_universe_ == extra_universe_at_start_ ? "as this start" : "at the next start");
+      break;
+    case kMute:
+      mute_ = !mute_;
+      rex::cvar::SetFlagByName("audio_mute", mute_ ? "true" : "false");
+      SaveSetting("audio_mute", mute_ ? "true" : "false");
+      REXLOG_INFO("[svr2011] options: MUTE {}", mute_ ? "ON" : "OFF");
+      break;
+    case kControllerApi:
+      pad_api_ = 1 - pad_api_;
+      SaveSetting("input_backend", pad_api_ ? "\"sdl\"" : "\"xinput\"");
+      REXLOG_INFO("[svr2011] options: CONTROLLER API {} ({})", pad_api_ ? "SDL" : "XINPUT",
+                  pad_api_ == pad_api_at_start_ ? "as this start" : "at the next start");
+      break;
+    case kAudioOutput:
+      audio_api_ = 1 - audio_api_;
+      SaveSetting("audio_backend", audio_api_ ? "\"sdl\"" : "\"xaudio2\"");
+      REXLOG_INFO("[svr2011] options: AUDIO OUTPUT {} ({})", audio_api_ ? "SDL" : "XAUDIO2",
+                  audio_api_ == audio_api_at_start_ ? "as this start" : "at the next start");
+      break;
+    case kLightBeams:
+      beams_ = !beams_;
+      rex::cvar::SetFlagByName("native_light_beams", beams_ ? "true" : "false");
+      SaveSetting("native_light_beams", beams_ ? "true" : "false");
+      break;
     case kDof:
       dof_ = !dof_;
       rex::cvar::SetFlagByName("depth_of_field", dof_ ? "true" : "false");
@@ -910,6 +1034,28 @@ void GraphicsPage::Change(int row, int dir) {
       int& v = row == kCpuDamage ? cpu_.damage : row == kCpuPin ? cpu_.pin : cpu_.momentum;
       v = (v + 1 + (dir ? dir : 1) + 5) % 5 - 1;
       svr2011::SetCpuTuning(cpu_);
+      break;
+    }
+    case kPinBar:  // (OFF, 1-10)
+      pin_bar_ = (pin_bar_ + (dir ? dir : 1) + 11) % 11;
+      svr2011::SetPinBar(pin_bar_);
+      break;
+    case kAiPreset:  // (AUTO -> SMART AI -> ORIGINAL -> AUTO; a hand-made set goes to AUTO first)
+      ai_ = ai_ == svr2011::SmartTuning{} ? svr2011::kSmartTop : ai_ == svr2011::kSmartTop ? svr2011::kSmartStock : svr2011::SmartTuning{};
+      svr2011::SetSmartTuning(ai_);
+      break;
+    case kAiAggression:
+    case kAiMoves:
+    case kAiFinishers:
+    case kAiPins:
+    case kAiKickouts:
+    case kAiWeapons:
+    case kAiRingout:
+    case kAiReads: {  // (AUTO, OFF, 1-10)
+      int& v = AiLever(row);
+      v = v < 0 ? (dir < 0 ? 10 : 0) : v + (dir ? dir : 1);
+      if (v > 10 || v < 0) v = -1;
+      svr2011::SetSmartTuning(ai_);
       break;
     }
     case kRouterPort:
@@ -1177,6 +1323,32 @@ void Text(ImDrawList* dl, ImFont* font, float size, ImVec2 at, ImU32 colour, con
 ImVec2 TextSize(ImFont* font, float size, const char* text) {
   return (font ? font : ImGui::GetFont())->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
 }
+// A help line centred on (cx, cy), kept inside `max_w`: smaller text first (down to 80%), then two lines
+// (the long lines ran past the panel's edges).
+void HelpLine(ImDrawList* dl, ImFont* font, float size, float cx, float cy, float max_w, ImU32 colour,
+              const std::string& text) {
+  const float w = TextSize(font, size, text.c_str()).x;
+  if (w <= max_w || w * 0.8f <= max_w) {
+    const float fs = w <= max_w ? size : size * max_w / w;
+    const ImVec2 sz = TextSize(font, fs, text.c_str());
+    Text(dl, font, fs, ImVec2(cx - sz.x * 0.5f, cy - sz.y * 0.5f), colour, text.c_str());
+    return;
+  }
+  // two lines, split at the space nearest the middle
+  size_t cut = std::string::npos;
+  for (size_t i = 0; i < text.size(); ++i)
+    if (text[i] == ' ' && (cut == std::string::npos ||
+                           std::abs(long(i) - long(text.size() / 2)) < std::abs(long(cut) - long(text.size() / 2))))
+      cut = i;
+  const std::string lines[2] = {cut == std::string::npos ? text : text.substr(0, cut),
+                                cut == std::string::npos ? std::string() : text.substr(cut + 1)};
+  float fs = size * 0.85f;
+  for (const std::string& l : lines) fs = std::min(fs, fs * max_w / std::max(1.0f, TextSize(font, fs, l.c_str()).x));
+  for (int k = 0; k < 2; ++k) {
+    const ImVec2 sz = TextSize(font, fs, lines[k].c_str());
+    Text(dl, font, fs, ImVec2(cx - sz.x * 0.5f, cy + (k ? 0.52f : -0.52f) * fs - sz.y * 0.5f), colour, lines[k].c_str());
+  }
+}
 
 // Test aid: SVR2011_TEST_PAGE_KEYS=<file> - each line written there ("G",
 // "Shift+H", "Escape") is pressed on the page's keyboard (as ImGui key
@@ -1229,6 +1401,7 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
     Load();
     tab_ = kDisplayTab;
     row_ = 0;
+    if (const char* v = std::getenv("SVR2011_TEST_GFX_TAB")) tab_ = std::clamp(std::atoi(v), 0, kTabs - 1);  // (test aid: the tab)
     if (const char* v = std::getenv("SVR2011_TEST_GFX_ROW")) row_ = std::atoi(v);  // (test aid: the cursor's row)
     mode_ = g_requested_mode.exchange(kGraphicsMode);
     control_row_ = control_top_ = 0;
@@ -1406,12 +1579,33 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
     // GRAPHICS: its tabs (LB / RB), the chosen one white on red; CONTROLS and
     // LANGUAGE: their name alone.
     const bool alone = mode_ == kLanguageMode || (mode_ == kControlsMode && kFirstControlTab == kPadTab);
-    const float ps = 18 * s;
+    float ps = 18 * s;
     float x = P(708, 0).x;
     const float cy = P(0, 101).y;
     const bool controls = mode_ == kControlsMode;
-    for (int i = 0; i < (alone ? 1 : controls ? int(kControlTabs) : int(kTabs)); ++i) {
-      const char* name = mode_ == kLanguageMode ? "LANGUAGE" : controls ? (alone ? "CONTROLS" : kControlTabNames[i]) : kTabNames[i];
+    const int tabs = alone ? 1 : controls ? int(kControlTabs) : int(kTabs);
+    const auto tab_name = [&](int i) {
+      return mode_ == kLanguageMode ? "LANGUAGE" : controls ? (alone ? "CONTROLS" : kControlTabNames[i]) : kTabNames[i];
+    };
+    const float hs = 15 * s;
+    const char* hint = alone ? "" : "LB / RB";
+    const ImVec2 hz = TextSize(g_menu_font, hs, hint);
+    // The names stop short of the LB / RB hint: smaller names and gaps when they would not fit (four tabs
+    // ran under it).
+    float gap = 24 * s;
+    {
+      float names = 0;
+      for (int i = 0; i < tabs; ++i) names += TextSize(g_menu_font, ps, tab_name(i)).x;
+      const float room = P(1112, 0).x - hz.x - 20 * s - x;  // (20: the last name's box edge and a gap)
+      const float need = names + gap * (tabs - 1);
+      if (need > room) {
+        gap = std::max(20 * s, gap * room / need);
+        const float k = std::min(1.0f, (room - gap * (tabs - 1)) / names);
+        ps *= k;
+      }
+    }
+    for (int i = 0; i < tabs; ++i) {
+      const char* name = tab_name(i);
       const bool chosen = alone || i == (controls ? control_tab_ : tab_);
       const ImVec2 z = TextSize(g_menu_font, ps, name);
       const ImVec2 a(x - 10 * s, cy - 13 * s), b(x + z.x + 10 * s, cy + 13 * s);
@@ -1421,11 +1615,8 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       }
       Text(dl, g_menu_font, ps, ImVec2(x, cy - z.y * 0.5f),
            chosen ? IM_COL32(255, 255, 255, 255) : IM_COL32(150, 150, 158, 255), name);
-      x += z.x + 24 * s;
+      x += z.x + gap;
     }
-    const float hs = 15 * s;
-    const char* hint = alone ? "" : "LB / RB";
-    const ImVec2 hz = TextSize(g_menu_font, hs, hint);
     Text(dl, g_menu_font, hs, ImVec2(P(1112, 0).x - hz.x, cy - hz.y * 0.5f), IM_COL32(150, 150, 158, 255),
          hint);
   }
@@ -1525,9 +1716,7 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
             ? "A: change   Y: add a button   X: clear   BACK: none"
             : "A: change   Y: add a key   X: clear   BACK: reset   (keyboard: Enter, Insert, Delete, R, Tab)";
     const float hs = 18 * s;
-    const ImVec2 sz = TextSize(g_menu_font, hs, help);
-    Text(dl, g_menu_font, hs, ImVec2(P(639, 0).x - sz.x * 0.5f, P(0, 508).y - sz.y * 0.5f),
-         IM_COL32(200, 200, 205, 255), help);
+    HelpLine(dl, g_menu_font, hs, P(639, 0).x, P(0, 508).y, 940 * s, IM_COL32(200, 200, 205, 255), help);
     const std::string line = now < notice_until_ ? notice_ : keys_off ? std::string("THE KEYBOARD AND MOUSE ARE OFF IN THE LAUNCHER'S SETTINGS") : std::string();
     if (!line.empty()) {
       const ImVec2 nz = TextSize(g_menu_font, hs, line.c_str());
@@ -1562,6 +1751,29 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       case kRouterPort: return router_port_ ? "ON" : "OFF";
       case kCpuPreset:
         return cpu_ == svr2011::CpuTuning{} ? "AUTO" : cpu_ == svr2011::kLegendPlus ? "LEGEND+" : "CUSTOM";
+      case kPinBar: {
+        static char b[16];
+        if (!pin_bar_) return "OFF";
+        std::snprintf(b, sizeof b, "%d", pin_bar_);
+        return b;
+      }
+      case kAiPreset:
+        return ai_ == svr2011::SmartTuning{} ? "AUTO" : ai_ == svr2011::kSmartTop ? "SMART AI" : ai_ == svr2011::kSmartStock ? "ORIGINAL" : "CUSTOM";
+      case kAiAggression:
+      case kAiMoves:
+      case kAiFinishers:
+      case kAiPins:
+      case kAiKickouts:
+      case kAiWeapons:
+      case kAiRingout:
+      case kAiReads: {
+        static char b[16];
+        const int v = const_cast<GraphicsPage*>(this)->AiLever(Row(id));
+        if (v < 0) return "AUTO";
+        if (v == 0) return "OFF";
+        std::snprintf(b, sizeof b, "%d", v);
+        return b;
+      }
       case kCpuReversal: {
         static char b[16];
         if (cpu_.reversal < 0) return "AUTO";
@@ -1585,6 +1797,15 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       case kTouch: return touch_ ? "ON" : "OFF";
       case kWide: return wide_ ? "FULL WIDTH" : "16:9";
       case kDof: return dof_ ? "ON" : "OFF";
+      case kLightBeams: return beams_ ? "ON" : "OFF";
+      case kInfiniteFinishers: return infinite_finishers_ ? "ON" : "OFF";
+      case kTitleBeltWeapon: return title_belt_weapon_ ? "ON" : "OFF";
+      case kUnlockAll: return unlock_all_ ? "ON" : "OFF";
+      case kFastLoads: return fast_loads_ ? "ON" : "OFF";
+      case kExtraUniverse: return extra_universe_ ? "ON" : "OFF";
+      case kMute: return mute_ ? "ON" : "OFF";
+      case kControllerApi: return pad_api_ ? "SDL (OTHER GAMEPADS)" : "XINPUT (XBOX CONTROLLERS)";
+      case kAudioOutput: return audio_api_ ? "SDL" : "XAUDIO2";
       case kMotionBlur: return blur_ ? "ON" : "OFF";
       case kSoft: return soft_ ? "ON (XBOX 360)" : "OFF";
       case kReplays: return replays_ ? "ON" : "OFF";
@@ -1655,12 +1876,31 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       case kCpuReversal: return "CPU REVERSAL CHANCE";
       case kCpuRates: return "CPU REVERSAL RATES";
       case kCpuDamage: return "DAMAGE";
-      case kCpuPin: return "PIN KICK-OUT";
+      case kCpuPin: return "REVERSAL WINDOW";  // (was PIN KICK-OUT)
       case kCpuMomentum: return "MOMENTUM";
+      case kPinBar: return "PIN BAR BY DAMAGE";
+      case kAiPreset: return "CPU AI";
+      case kAiAggression: return "AI: AGGRESSION";
+      case kAiMoves: return "AI: MOVE VARIETY";
+      case kAiFinishers: return "AI: FINISHERS";
+      case kAiPins: return "AI: PINS";
+      case kAiKickouts: return "AI: KICK-OUTS";
+      case kAiWeapons: return "AI: WEAPONS";
+      case kAiRingout: return "AI: FOLLOWS YOU OUT";
+      case kAiReads: return "AI: READS YOUR MOVES";
       case kFullSpeed: return "FULL SPEED";
       case kTouch: return "TOUCH CONTROLS";
       case kWide: return "WIDE SCREENS";
       case kDof: return "DEPTH OF FIELD";
+      case kLightBeams: return "LIGHT BEAMS";
+      case kInfiniteFinishers: return "INFINITE FINISHERS";
+      case kTitleBeltWeapon: return "TITLE BELT AT RINGSIDE";
+      case kUnlockAll: return "EVERYTHING UNLOCKED";
+      case kFastLoads: return "FASTER LOADING SCREENS";
+      case kExtraUniverse: return "EXTRA UNIVERSE MODE";
+      case kMute: return "MUTE";
+      case kControllerApi: return "CONTROLLER API";
+      case kAudioOutput: return "AUDIO OUTPUT";
       case kMotionBlur: return "MOTION BLUR";
       case kSoft: return "SOFT FILTER";
       case kReplays: return "REPLAYS";
@@ -1712,9 +1952,32 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       case kCpuDamage:
         return "Damage as on that difficulty (EASY less, LEGEND more). AUTO: the match's difficulty.";
       case kCpuPin:
-        return "The pin kick-out as on that difficulty (LEGEND: the shortest window). AUTO: the match's difficulty.";
+        return "How long a reversal press counts, as on that difficulty (LEGEND: the shortest). AUTO: the match's difficulty.";
       case kCpuMomentum:
         return "Momentum and stamina rates as on that difficulty. AUTO: the match's difficulty.";
+      case kPinBar:
+        return "Your kick-out zone gets narrower the more damage you have taken. OFF: the game's own zone. Online the "
+               "host's setting counts.";
+      case kAiPreset:
+        return "How the CPU decides. AUTO: smarter on every DIFFICULTY, tougher on the harder ones. SMART AI: every AI "
+               "row below at its top. ORIGINAL: the game's own AI. Online the host's settings count.";
+      case kAiAggression:
+        return "The CPU attacks when it can instead of waiting, and taunts less. OFF: the game's own. AUTO: by difficulty.";
+      case kAiMoves:
+        return "The CPU mixes its attacks: strong grapples, combos, corner and running moves, fewer weak strikes.";
+      case kAiFinishers:
+        return "The CPU builds momentum faster and sets up its signature and finisher on every difficulty.";
+      case kAiPins:
+        return "The CPU goes for the pin when you are hurt.";
+      case kAiKickouts:
+        return "The CPU kicks out of your pins more often while it is not badly hurt, also late in the count.";
+      case kAiWeapons:
+        return "The CPU fetches weapons, ladders and tables more often where the match allows them.";
+      case kAiRingout:
+        return "When you are outside the ring the CPU comes after you instead of waiting for the count.";
+      case kAiReads:
+        return "The CPU learns from you: a kind of attack you keep repeating gets reversed more, and it guards against "
+               "your finisher.";
       case kPing: return "Online matches: the delay to the other players at the top right (bars: green under 150 ms, yellow under 250, red above).";
       case kFullSpeed:
         return full_speed_ ? "The game keeps its normal speed when the frame rate drops (and at 30 FPS)."
@@ -1722,6 +1985,34 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
       case kTouch: return "The on-screen controller. Its EDIT button moves, resizes and remaps it.";
       case kWide: return "Screens wider than 16:9: matches fill the width (menus stay 16:9).";
       case kDof: return "Wide shots blur what is out of focus. OFF: the whole ring stays sharp.";
+      case kTitleBeltWeapon:
+        return "ON: in a title match the title belt lies by the ringside bell - pick it up and use it as a weapon. "
+               "Offline matches only.";
+      case kInfiniteFinishers:
+        return "ON: a finisher doesn't use the momentum meter up - with it full, keep doing finishers (players and "
+               "CPUs). Offline matches only.";
+      case kLightBeams:
+        return "The arena's spotlight beams, lamp flares, sign glow and camera flashes. OFF: a quarter fewer draws "
+               "in a match - faster on weak phones, the arena looks flatter.";
+      case kUnlockAll:
+        return unlock_all_ == unlock_all_at_start_
+                   ? "ON: every locked superstar, arena and item open from the start (DLC stays). OFF: unlock them "
+                     "by playing. Next start."
+                   : "Takes effect the next time the game starts.";
+      case kFastLoads: return "The game runs faster while a loading screen is up (its animation plays faster).";
+      case kExtraUniverse:
+        return extra_universe_ == extra_universe_at_start_
+                   ? "ON: your own WWE Universe week - stock shows on other days and custom shows (EDIT UNIVERSE). "
+                     "OFF: the stock week. Next start."
+                   : "Takes effect the next time the game starts.";
+      case kMute: return "No sound at all: music, commentary and effects.";
+      case kControllerApi:
+        return pad_api_ == pad_api_at_start_
+                   ? "XINPUT: Xbox controllers (and PlayStation ones). SDL: other gamepads. Next start."
+                   : "Takes effect the next time the game starts.";
+      case kAudioOutput:
+        return audio_api_ == audio_api_at_start_ ? "XAUDIO2 is recommended; SDL if the sound stutters or is missing. Next start."
+                                                 : "Takes effect the next time the game starts.";
       case kMotionBlur: return "Blur and trails on fast moves and replays.";
       case kSoft: return "The game's 720p smoothing filter: blurs wide shots at higher resolutions.";
       case kReplays: return "Instant replays after finishers and the highlights at the end of a match.";
@@ -1742,7 +2033,8 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
         return "The game's picture size. AUTO fills the screen; lower is faster (360P / 480P: softer, for weak "
                "devices; 1080P: sharp on a 1080p screen, lighter than AUTO's 1440P). ANTI-ALIASING draws it bigger.";
       case kCrowd:
-        return crowd_ == crowd_at_start_ ? "The people in the seats. LOW: empty seats. MED: about half. HIGH: everyone."
+        return crowd_ == crowd_at_start_ ? "The people in the seats. LOW: empty seats. QUARTER: about a quarter - faster on weak phones. "
+                                           "MED: about half. HIGH: everyone."
                                          : "Takes effect the next time the game starts.";
       case kShadows:
         return "The real-time shadows, on the wrestlers and around them. LOW / MED: a smaller shadow map, softer and "
@@ -1845,9 +2137,7 @@ void GraphicsPage::OnDraw(ImGuiIO& io) {
     if (id == kRenderer && restart_renderer)
       help = "Takes effect the next time the game starts.";
     const float hs = 18 * s;
-    const ImVec2 sz = TextSize(g_menu_font, hs, help.c_str());
-    Text(dl, g_menu_font, hs, ImVec2(P(639, 0).x - sz.x * 0.5f, P(0, 508).y - sz.y * 0.5f),
-         IM_COL32(200, 200, 205, 255), help.c_str());
+    HelpLine(dl, g_menu_font, hs, P(639, 0).x, P(0, 508).y, 940 * s, IM_COL32(200, 200, 205, 255), help);
   }
 
   if (back) Hide();
@@ -1892,7 +2182,7 @@ void InstallGraphicsPage(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window,
 bool GuestPagesHoldInput() {
   return g_open.load() || g_wait_release.load() || AchievementsPageHoldsInput() || JukeboxPageHoldsInput() ||
          BackgroundsPageHoldsInput() || WeaponsPageHoldsInput() || TouchControlsHoldInput() || OnlineOverlayHoldsInput() ||
-         MysteryOpponentHoldsInput() || ReportPageHoldsInput();
+         MysteryOpponentHoldsInput() || ReportPageHoldsInput() || StockLooksPageHoldsInput() || UniverseEditHoldsInput();
 }
 
 void SetGraphicsPageFonts(ImFont* menu, ImFont* title) {

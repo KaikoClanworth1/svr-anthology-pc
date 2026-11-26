@@ -761,6 +761,66 @@ void ShowPage(uint8_t* base) {
 // textures); a custom arena's vs/<name>.dds replace its base arena's
 // pictures of that name (see the loading and VS screens below).
 const void* g_redirected_custom = nullptr;
+std::atomic<bool> g_crowd_all_off{false};  // (the match's custom arena has every crowd stand off: ArenaCrowdAllOff)
+
+// Report f3dd4f: a custom arena whose crowd parts are all off - its manifest's crowd.parts lists stands, every one
+// at 0 rows, and its file's seat table (pack 0x4E20, 21100) has no one left in any people group. The far crowd (the
+// game's own ~10,600 seats, the same in every arena - not in the seat table) is then left out too: a port without
+// the stock bowl showed it floating. Read once per arena (its file at the match's load).
+bool CrowdAllOff(const CustomArena& c) {
+  static std::mutex mu;
+  static std::map<std::string, bool> known;  // (by its file)
+  std::lock_guard lock(mu);
+  if (const auto it = known.find(c.file); it != known.end()) return it->second;
+  bool& off = known[c.file] = false;
+  std::string parts;
+  for (size_t at = 0; at < c.manifest.size();) {
+    size_t end = c.manifest.find('\n', at);
+    if (end == std::string::npos) end = c.manifest.size();
+    if (c.manifest.compare(at, 12, "crowd.parts=") == 0) parts = c.manifest.substr(at + 12, end - at - 12);
+    at = end + 1;
+  }
+  bool listed = false, all_zero = true;
+  for (size_t at = 0; at < parts.size();) {
+    size_t end = parts.find(',', at);
+    if (end == std::string::npos) end = parts.size();
+    const std::string one = parts.substr(at, end - at);
+    const size_t colon = one.find(':');
+    if (colon != std::string::npos) listed = true, all_zero = all_zero && std::atoi(one.c_str() + colon + 1) == 0;
+    at = end + 1;
+  }
+  if (!listed || !all_zero) return off;
+  svrfmt::Bytes d;
+  svrfmt::Epac e;
+  if (!svrfmt::ReadFile((g_game / c.file).string(), d) || !svrfmt::EpacRead(d, e)) return off;
+  bool seen = false, people = false;
+  for (const auto& g : e.groups)
+    for (const auto& en : g.entries) {
+      std::vector<svrfmt::PachEntry> top;
+      if (seen || !svrfmt::IsPach(en.data) || !svrfmt::PachRead(en.data, top)) continue;
+      for (const auto& t : top) {
+        if (t.id != 0x4E20) continue;
+        std::vector<svrfmt::PachEntry> pack;
+        if (!svrfmt::PachRead(svrfmt::Unpack(t.data), pack)) continue;
+        for (const auto& p : pack) {
+          if (p.id != 21100) continue;
+          const svrfmt::Bytes raw = svrfmt::Unpack(p.data);
+          const std::string text(raw.begin(), raw.end());
+          seen = true;
+          // people groups: "[n] count" lines after the seat block
+          for (size_t at = text.find("\n["); at != std::string::npos; at = text.find("\n[", at + 1)) {
+            const size_t close = text.find(']', at);
+            if (close != std::string::npos && std::atoi(text.c_str() + close + 1) > 0) people = true;
+          }
+        }
+      }
+    }
+  off = seen && !people;
+  REXLOG_INFO("[svr2011] arena mods: {} - crowd parts all off{}", c.name,
+              off ? ": its far crowd is left out too" : seen ? ", but its seat table still has people (far crowd kept)"
+                                                       : ", no seat table found (far crowd kept)");
+  return off;
+}
 // what the last pick (A) or the screen's opening left chosen (B restores it)
 const void* g_committed_custom = nullptr;
 int g_committed_host = -1;
@@ -999,9 +1059,26 @@ bool AnySuperstarLoading() {
   return false;
 }
 
+// A custom Universe show (Mods/Shows) with a loading picture: SetShowLoading. (Its folder as extra_universe.cpp reads
+// it, with the same test aid; a show switched off still counts - the read is only the game's own pictures.)
+bool AnyShowLoading() {
+  std::error_code ec;
+  fs::path dir = g_game / "Mods" / "Shows";
+  if (const char* test = std::getenv("SVR2011_TEST_EXTRA_SHOWS")) dir = test;
+  for (const auto& d : fs::directory_iterator(dir, ec)) {
+    if (!d.is_directory(ec)) continue;
+    if (fs::exists(d.path() / "load.dds", ec)) return true;
+    svrfmt::Bytes man;
+    if (svrfmt::ReadFile((d.path() / "manifest.txt").string(), man) &&
+        std::string(man.begin(), man.end()).find("\nloading=") != std::string::npos)
+      return true;
+  }
+  return false;
+}
+
 void LoadLoadingPictures() {
   const bool wanted = std::any_of(g_customs.begin(), g_customs.end(), [](const CustomArena& c) { return !c.load.empty(); }) ||
-                      AnySuperstarLoading();
+                      AnySuperstarLoading() || AnyShowLoading();
   if (!wanted) {
     REXLOG_INFO("[svr2011] arena mods: no custom loading screens - the game's own aren't read");
     std::lock_guard lock(g_load_pics_mutex);
@@ -1041,13 +1118,17 @@ svrfmt::Bytes LoadPart(const svrfmt::Bytes& load, int part) {
 
 svrfmt::Bytes g_star_load;   // a superstar mod's loading picture for the match being set up (kept swapped, as c->load)
 std::string g_star_load_file;
+svrfmt::Bytes g_show_load;   // a custom Universe show's (the same; after the superstar's, before the arena's)
+std::string g_show_load_file;
 const CustomArena* g_swaps_arena = nullptr;   // (SetDecodeSwaps' last arena and host: rebuilt with g_star_load)
 int g_swaps_host = -1;
 
 void SetDecodeSwaps(const CustomArena* c, int host) {
   g_swaps_arena = c, g_swaps_host = host;
   auto t = std::make_shared<DecodeSwaps>();
-  const svrfmt::Bytes& load_pic = !g_star_load.empty() ? g_star_load : c ? c->load : g_star_load;   // (the superstar's wins)
+  // (the superstar's wins, then the show's, then the arena's)
+  const svrfmt::Bytes& load_pic = !g_star_load.empty() ? g_star_load : !g_show_load.empty() ? g_show_load : c ? c->load : g_star_load;
+  const std::string& load_file = !g_star_load.empty() ? g_star_load_file : g_show_load_file;
   if (c || !load_pic.empty()) {
     t->theme = c ? host : -1;
     t->arena = c ? c->id : std::string();
@@ -1061,7 +1142,7 @@ void SetDecodeSwaps(const CustomArena* c, int host) {
     };
     if (!load_pic.empty() && !LoadingPicturesReady(std::chrono::seconds(10))) {
       REXLOG_WARN("[svr2011] arena mods: the game's loading pictures still not read after 10 s - {} keeps the game's",
-                  c ? c->id : g_star_load_file);
+                  c && load_file.empty() ? c->id : load_file);
     } else if (!load_pic.empty()) {
       const svrfmt::Bytes load = Swap16(load_pic.data(), load_pic.size());  // (kept swapped: back to file order)
       std::shared_ptr<const svrfmt::Bytes> parts[3];
@@ -1082,13 +1163,15 @@ void SetDecodeSwaps(const CustomArena* c, int host) {
     }
   }
   REXLOG_INFO("[svr2011] arena mods: loading / VS pictures {} for {} (theme {:02}){}", t->swaps.size(),
-              c ? c->id : std::string("-"), host, g_star_load.empty() ? "" : " - the loading picture " + g_star_load_file);
+              c ? c->id : std::string("-"), host,
+              !g_star_load.empty() ? " - the loading picture " + g_star_load_file
+              : !g_show_load.empty() ? " - the show's loading picture " + g_show_load_file : std::string());
   std::lock_guard lock(g_decode_mutex);
   g_decode = c || !load_pic.empty() ? std::move(t) : nullptr;
 }
 
-void StarLoading(const std::string& file) {
-  if (file == g_star_load_file) return;
+// A loading picture file (1024 x 512 DXT5), kept swapped; empty when "" or not one (`who` warns).
+svrfmt::Bytes ReadLoadPicture(const std::string& file, const char* who) {
   svrfmt::Bytes pic;
   if (!file.empty()) {
     svrfmt::Bytes dds;
@@ -1097,10 +1180,22 @@ void StarLoading(const std::string& file) {
         info.format == svrfmt::DxtFormat::kDxt5 && dds.size() >= 128 + 1024 * 512)
       pic = Swap16(dds.data() + 128, 1024 * 512);
     else
-      REXLOG_WARN("[svr2011] superstar mods: {} is not a 1024 x 512 DXT5 loading picture", file);
+      REXLOG_WARN("[svr2011] {}: {} is not a 1024 x 512 DXT5 loading picture", who, file);
   }
-  g_star_load = std::move(pic);
+  return pic;
+}
+
+void StarLoading(const std::string& file) {
+  if (file == g_star_load_file) return;
+  g_star_load = ReadLoadPicture(file, "superstar mods");
   g_star_load_file = file;
+  SetDecodeSwaps(g_swaps_arena, g_swaps_host);
+}
+
+void ShowLoading(const std::string& file) {
+  if (file == g_show_load_file) return;
+  g_show_load = ReadLoadPicture(file, "extra universe: a show's loading picture");
+  g_show_load_file = file;
   SetDecodeSwaps(g_swaps_arena, g_swaps_host);
 }
 
@@ -1446,13 +1541,17 @@ REX_HOOK_RAW(sub_82773F00) {
                   as, arena, rd(0x82E3DE40), as, file.empty() ? "original" : file);
     }
     // (for reports: a custom arena chosen whose file the match doesn't load - the stock arena plays)
+    bool all_off = false;
     if (const auto* c = static_cast<const CustomArena*>(g_redirected_custom); c && g_redirected_file >= 0) {
-      if (as != g_redirected_file && svr2011::ArenaNumberFor(g_redirected_file) != as)
+      if (as != g_redirected_file && svr2011::ArenaNumberFor(g_redirected_file) != as) {
         REXLOG_WARN("[svr2011] arena mods: {} chosen (arena {} plays as {}), but the match is in arena {} (as {}) - not it",
                     c->name, g_redirected_host, g_redirected_file, arena, as);
-      else
+      } else {
         REXLOG_INFO("[svr2011] arena mods: the match plays {} (BG{:02})", c->name, g_redirected_file);
+        all_off = CrowdAllOff(*c);
+      }
     }
+    g_crowd_all_off = all_off;
   } else {
     REXLOG_INFO("[svr2011] arena mods: a match loads with no match screen (arena not checked)");
   }
@@ -1856,6 +1955,7 @@ void SetMatchLoading(bool loading) {
 void SetMatchLoading(bool loading) { g_match_loading = loading; }
 #endif
 void SetSuperstarLoading(const std::string& file) { StarLoading(file); }
+void SetShowLoading(const std::string& file) { ShowLoading(file); }
 
 std::string ArenaModInUse(int* tile) {
   // (the arena redirected is the one the match loads - the online screen's A
@@ -1865,6 +1965,8 @@ std::string ArenaModInUse(int* tile) {
   if (tile) *tile = g_redirected_host;
   return c->id;
 }
+
+bool ArenaCrowdAllOff() { return g_crowd_all_off.load(std::memory_order_relaxed); }
 
 std::string ArenaModManifest() {
   const auto* c = static_cast<const CustomArena*>(g_redirected_custom);
@@ -2144,18 +2246,31 @@ void InstallArenaMods(rex::memory::Memory* memory, rex::filesystem::VirtualFileS
     // (the arenas come through the overlay from the start: their copies)
     std::lock_guard lock(g_mutex);
     PrepareOverlay();
-    REXLOG_INFO("[svr2011] crowd: {}", crowd::Level() == 1 ? "medium - arenas with half their crowd"
-                                                           : "off - arenas without their crowd");
+    REXLOG_INFO("[svr2011] crowd: {}", crowd::Level() != 1 ? "off - arenas without their crowd"
+                                       : crowd::Quarter()  ? "quarter - arenas with half their crowd, a quarter drawn"
+                                                           : "medium - arenas with half their crowd");
   }
   LoadCustomArenas();
   // Test aid: SVR2011_TEST_ARENA_MOD=<custom arena folder> - it is picked from the start, on its base arena's tile
   // (SVR2011_TEST_MATCH arena=<that base> plays it); SVR2011_TEST_ARENA_TILE=<n> - on arena n's tile instead (as on
   // a page where it sits on another arena's tile: SVR2011_TEST_MATCH arena=<n>). Tile 0 crashes at the load with a mod
   // (FATAL call 0xA9AAAAAA, 2.1.8 too; a real pick on tile 0 plays) - use another tile.
+  // Trap (23 Nov): a base-0 mod (it plays as arena 0) can't be tested this way at all - on tile 0 it crashes as
+  // above, on any other tile the main menu never comes (plays-as arena 0 set at boot). Players can't hit either: a
+  // real pick on the arena select plays, back to the main menu too. So it is refused here: test it with a script
+  // that picks it (svrtest script ... arena select page 2, RIGHT until "arena select: <NAME> on", A).
   if (const char* v = std::getenv("SVR2011_TEST_ARENA_MOD"); v && *v) {
     const char* t = std::getenv("SVR2011_TEST_ARENA_TILE");
     for (const auto& c : g_customs)
       if (c.id == v) {
+        if (c.base_arena == 0) {
+          REXLOG_WARN("[svr2011] arena mods: test - {} not picked: its base is arena 0, and a base-0 mod picked at "
+                      "boot crashes on tile 0 or stops the main menu on another tile ({}); pick it on the arena "
+                      "select instead (a script: page 2, RIGHT until \"arena select: {} on\", A)",
+                      c.name, t && *t ? std::string("SVR2011_TEST_ARENA_TILE=") + t : std::string("no tile given"),
+                      c.name);
+          continue;
+        }
         PointAt(&c, t && *t ? std::atoi(t) : c.base_arena >= 0 ? c.base_arena : 1);
         REXLOG_INFO("[svr2011] arena mods: test - {} picked on arena {}'s tile (plays as arena {})", c.name,
                     g_redirected_host, g_redirected_file);

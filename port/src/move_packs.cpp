@@ -84,6 +84,7 @@
 #include <rex/thread.h>
 #include <rex/system/xam/content_manager.h>
 
+#include "../modmaker/svrfmt/cache_limits.h"
 #include "../modmaker/svrfmt/pac.h"
 #include "util.h"
 
@@ -1178,7 +1179,26 @@ bool BuildMotionFile(const fs::path& src, const fs::path& dst, const std::string
   // match: grown past it by packs' motions the match load hung there in 2.1.4.1, 21 Oct report; model_mem.cpp
   // gives it fallback memory now. The size in the log says so.)
   for (const auto& [type_name, blob] : changed)
-    if (blob.size() >= (16u << 20))
+    if (svrfmt::PerWrestlerBank(type_name) && blob.size() > svrfmt::kFileCacheBytes) {
+      // (report 74b75f: read into the 20 MB cache for every wrestler - past it each copy takes the fallback memory
+      // and a Royal Rumble ran out; svrfmt/cache_limits.h. Logged with the packs that add the most to it.)
+      std::map<std::string, uint64_t> by_pack;
+      std::set<uint32_t> seen;
+      for (const auto& [path, motions] : entries.at(type_name))
+        for (const Motion& m : motions)
+          if (seen.insert(Key(m.id, m.x, m.y)).second) by_pack[m.pack] += m.data.size() + svrfmt::kBankEntryBytes;
+      std::vector<std::pair<uint64_t, std::string>> top;
+      for (const auto& [pack, bytes] : by_pack) top.emplace_back(bytes, pack);
+      std::sort(top.rbegin(), top.rend());
+      std::string list;
+      for (size_t i = 0; i < top.size() && i < 5; ++i)
+        list += fmt::format("{}\"{}\" {:.1f} MB", i ? ", " : "", top[i].second, top[i].first / 1048576.0);
+      REXLOG_WARN("[svr2011] move packs: {} {} is {:.1f} MB - more than the game's {} MB file cache: every wrestler's "
+                  "copy takes the fallback memory and a match with many wrestlers (a Royal Rumble) can run out; {:.1f} MB "
+                  "too much. Most added by: {}",
+                  pac, type_name, blob.size() / 1048576.0, svrfmt::kFileCacheBytes >> 20,
+                  (blob.size() - svrfmt::kFileCacheBytes) / 1048576.0, list);
+    } else if (blob.size() >= (16u << 20))
       REXLOG_INFO("[svr2011] move packs: {} {} is {:.1f} MB{}", pac, type_name, blob.size() / 1048576.0,
                   type_name == "MOTP/GAME" && blob.size() >= (19u << 20)
                       ? " - more than the game's 20 MB file cache can take beside the match's other files (it loads "
@@ -2082,9 +2102,12 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
   std::vector<fs::path> dirs;
   // (attire mods replacing an attire the game's pac has: generated packs, a pacentry line each)
   PrepareAttirePacks(game, dlc_root);
+  // (stock looks - Mods\StockLooks\looks.txt: Create-a-Superstar parts on stock attires, generated packs the same way)
+  PrepareStockLooks(game);
   // (title mods: their belt models, pacentry lines into evt\evtobj.pac - title_mods.h)
   std::vector<fs::path> roots = {game / "Mods" / "Superstars", game / "Mods" / "Moves",
-                                 game / "Mods" / "SuperstarOverlay" / "attirepacks", game / "Mods" / "Titles"};
+                                 game / "Mods" / "SuperstarOverlay" / "attirepacks",
+                                 game / "Mods" / "SuperstarOverlay" / "stocklooks", game / "Mods" / "Titles"};
   // (test aid SVR2011_TEST_PACKS=<folder>: the packs from <folder>/Superstars/*/moves and <folder>/Moves/* only -
   // a big merge timed without the player's mods; the overlay is still Mods/PacOverlay)
   if (const char* v = std::getenv("SVR2011_TEST_PACKS"); v && *v) {
@@ -2439,6 +2462,14 @@ std::vector<bool> g_stock_ok;        // the stock game plays the id without pack
 // starts a move there (docs/MOVE_PORTING.md 2.4) - the pair stood frozen in its first frame. Bundled Mankind 2.0.3's
 // Double Axe Handle 8 on 17093 (template 11003) froze matches (report 20261101-073525-b564c9; 2.0.4 moved it).
 bool NeverStarts(uint16_t id, uint16_t from) { return id >= 16000 && id / 1000 != from / 1000; }
+// A pack's copy of a submission (template 21000-21499) on a record outside those ids: the game tells a hold by its
+// id (sub_821B57F8 and its family test 21000-21499), so the copy plays its first part and the attacker stays in
+// it - report a36c2d (Marcus Cor Von's 3903 held him on the spot while his opponent got up, every time; the
+// game asked for it as a streamed motion that second), c017e9 (Sabu's SS Camel Clutch on 5962, held at frame 74).
+// No record in 21000-21499 is free, so such a copy can't be moved: not usable, movesets keep the base's move.
+bool HoldOffRange(uint16_t id, uint16_t from) {
+  return from >= 21000 && from < 21500 && (id < 21000 || id >= 21500);
+}
 
 // MoveUsable's list and CategoryDefaultMove's table from MOVS/WAZE records as in the file (the packs' patch
 // applied): at start-up from misc.pac (a match never loads MOVS/WAZE itself - CREATE A MOVE-SET does) and
@@ -2460,7 +2491,7 @@ void SetMoveTables(const uint8_t* w) {
   // (but not a copy on a record the game never starts - NeverStarts: movesets keep the base's move, a saved edit
   // the mod's own)
   for (const auto& [id, from] : g_copies)
-    if (NeverStarts(id, from)) usable[id] = false;
+    if (NeverStarts(id, from) || HoldOffRange(id, from)) usable[id] = false;
   // per category, the moves a slot falls back to in a match when its own has no record (cam_mod_moves.cpp), in
   // order: the game's moves (not a pack's) of that category the game always shows (unlock 512 or 1-3), then its
   // other game moves - CategoryDefaultMove takes the first one that plays (report 0afa16: category 3's first,
@@ -2555,6 +2586,14 @@ void LoadMoveTables(const fs::path& game) {
     if (!never.empty())
       REXLOG_WARN("[svr2011] move packs: moves on records the game never starts (16000 and up outside the template's "
                   "thousand - not usable, movesets keep other moves; port them again):{}", never);
+  }
+  {
+    std::string holds;
+    for (const auto& [id, from] : g_copies)
+      if (HoldOffRange(id, from)) holds += fmt::format(" {} (from {})", id, from);
+    if (!holds.empty())
+      REXLOG_WARN("[svr2011] move packs: submissions copied outside 21000-21499 - the game holds the attacker in their "
+                  "first part (not usable, movesets keep other moves):{}", holds);
   }
   {
     std::string gone;

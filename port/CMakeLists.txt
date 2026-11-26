@@ -68,6 +68,7 @@ set(SVR2011_SOURCES
     src/match_record.cpp
     src/caw_check.cpp
     src/caw_face.cpp
+    src/blood.cpp
     src/caw_limits.cpp
     src/match_hud.cpp
     src/slobber_knocker.cpp
@@ -78,6 +79,7 @@ set(SVR2011_SOURCES
     src/online_rules.cpp
     src/three_stages.cpp
     src/mystery_opponent.cpp
+    src/cae_attire.cpp
     src/backgrounds_page.cpp
     src/weapons_page.cpp
     src/report_page.cpp
@@ -86,6 +88,8 @@ set(SVR2011_SOURCES
     src/title_exhibition.cpp
     src/weapon_mods.cpp
     src/cpu_difficulty.cpp
+    src/cpu_ai_trace.cpp
+    src/cpu_smart.cpp
     src/crowd_fight.cpp
     src/fast_loads.cpp
     src/fast_start.cpp
@@ -99,8 +103,13 @@ set(SVR2011_SOURCES
     src/hair_dump.cpp
     src/superstar_mods.cpp
     src/superstar_threads.cpp
+    src/stock_looks.cpp
+    src/stock_looks_page.cpp
     src/universe_mods.cpp
     src/universe_welcome.cpp
+    src/universe_log.cpp
+    src/extra_universe.cpp
+    src/universe_edit.cpp
     src/crowd_signs.cpp
     src/media_mods.cpp
     src/vs_styles.cpp
@@ -119,7 +128,9 @@ set(SVR2011_SOURCES
     src/title_belts.cpp
     src/text_guard.cpp
     src/menu_touch.cpp
+    src/cae_steps.cpp
     src/big_roster.cpp
+    src/infinite_finishers.cpp
     src/post_effects.cpp
     src/replays.cpp
     src/reel_save.cpp
@@ -417,7 +428,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/svr2011_launcher.c")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${doc_path}")
     endforeach()
     add_executable(svr2011_modmaker WIN32
-        modmaker/app.cpp launcher/report_send.c launcher/update_log.c launcher/report_receipts.c modmaker/arena_page.cpp modmaker/star_page.cpp modmaker/threads_page.cpp modmaker/simple_star.cpp modmaker/simple_steps.cpp modmaker/simple_arena.cpp modmaker/simple_port.cpp modmaker/disc_list.cpp modmaker/mod_check.cpp modmaker/signs_page.cpp modmaker/forfun_page.cpp modmaker/title_page.cpp modmaker/caw_part_page.cpp modmaker/backgrounds_page.cpp
+        modmaker/app.cpp launcher/report_send.c launcher/update_log.c launcher/report_receipts.c modmaker/arena_page.cpp modmaker/star_page.cpp modmaker/threads_page.cpp modmaker/simple_star.cpp modmaker/simple_steps.cpp modmaker/simple_arena.cpp modmaker/simple_port.cpp modmaker/disc_list.cpp modmaker/mod_check.cpp modmaker/signs_page.cpp modmaker/forfun_page.cpp modmaker/title_page.cpp modmaker/caw_part_page.cpp modmaker/backgrounds_page.cpp modmaker/staff_page.cpp modmaker/show_page.cpp
         modmaker/media_page.cpp modmaker/full_preview.cpp modmaker/audio_out.cpp modmaker/video_mf.cpp modmaker/hair_sim.cpp modmaker/model_materials.cpp modmaker/material_panel.cpp modmaker/moves_page.cpp modmaker/move_check.cpp modmaker/anims_page.cpp modmaker/assets_page.cpp
         modmaker/icons_page.cpp modmaker/caw_page.cpp modmaker/help_page.cpp modmaker/other_page.cpp modmaker/match_page.cpp
         modmaker/tool_run.cpp modmaker/session_log.cpp launcher/movie_maker.c launcher/bink_encode.c launcher/caw_import.c launcher/stfs.c launcher/move_warning.c
@@ -445,7 +456,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/svr2011_launcher.c")
     # (Media Foundation only when used: Windows "N" without the Media Feature Pack)
     target_link_options(svr2011_modmaker PRIVATE -Wl,/DELAYLOAD:mfplat.dll -Wl,/DELAYLOAD:mfreadwrite.dll)
     set_target_properties(svr2011_modmaker PROPERTIES OUTPUT_NAME "SvR2011 Mod Maker")
-    add_executable(svr2011_launcher WIN32 launcher/svr2011_launcher.c launcher/move_warning.c launcher/apk_package.c launcher/switch_package.c launcher/report.c launcher/report_send.c launcher/update_log.c launcher/report_receipts.c launcher/reports_tab.c launcher/suggestions_tab.c launcher/supporters_tab.c launcher/entrance_clash.c launcher/report_match.c launcher/report_flow.c launcher/stfs.c launcher/caw_import.c launcher/save_cleaner.c launcher/verify.c launcher/movie_maker.c launcher/bink_encode.c launcher/bink_decode.c launcher/updater.c launcher/release_check.c launcher/unzip.c launcher/mods_tab.c launcher/backgrounds.c launcher/music_tab.c launcher/roster_tab.c launcher/texpacks_tab.c launcher/ui_theme.c launcher/setup_tab.c launcher/discover_tab.c launcher/music_level.c launcher/nat_check.c launcher/launcher.rc src/utf8.manifest)
+    add_executable(svr2011_launcher WIN32 launcher/svr2011_launcher.c launcher/move_warning.c launcher/apk_package.c launcher/switch_package.c launcher/report.c launcher/report_send.c launcher/update_log.c launcher/report_receipts.c launcher/reports_tab.c launcher/suggestions_tab.c launcher/supporters_tab.c launcher/week_tab.c launcher/settings_page.c launcher/entrance_clash.c launcher/report_match.c launcher/report_flow.c launcher/stfs.c launcher/caw_import.c launcher/save_cleaner.c launcher/verify.c launcher/movie_maker.c launcher/bink_encode.c launcher/bink_decode.c launcher/updater.c launcher/release_check.c launcher/unzip.c launcher/mods_tab.c launcher/backgrounds.c launcher/music_tab.c launcher/roster_tab.c launcher/texpacks_tab.c launcher/ui_theme.c launcher/setup_tab.c launcher/discover_tab.c launcher/music_level.c launcher/nat_check.c launcher/launcher.rc src/utf8.manifest)
     set_target_properties(svr2011_launcher PROPERTIES OUTPUT_NAME "SvR2011 Launcher")
     # The SvR Anthology launcher (branch anthology): SVR Anthology by Yumboy11 - his installer, then the game
     # with --game_data_root; no mods, no online (launcher/anthology_launcher.c).

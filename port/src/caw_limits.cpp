@@ -32,6 +32,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #if defined(__ANDROID__)
 #include <unistd.h>
 #endif
@@ -118,7 +120,11 @@ REX_HOOK_RAW(sub_828D6388) {
 // (sub_8269B2D0) gives it back there.
 namespace {
 rex::memory::Memory* g_memory = nullptr;
-constexpr uint32_t kFallbackMax = 192u << 20;
+// (test aid SVR2011_TEST_FALLBACK_CAP_MB=<MB>: a lower cap - a full fallback memory sooner)
+const uint32_t kFallbackMax = [] {
+  if (const char* v = std::getenv("SVR2011_TEST_FALLBACK_CAP_MB"); v && *v) return uint32_t(std::strtoul(v, nullptr, 10)) << 20;
+  return 192u << 20;
+}();
 std::mutex g_fallback_mutex;
 std::unordered_map<uint32_t, uint32_t> g_fallback;  // guest pointer -> size
 uint32_t g_fallback_bytes = 0;
@@ -174,12 +180,43 @@ uint32_t CawHeapFallback(uint32_t size) {
   return ptr;
 }
 
+namespace {
+// (test aid SVR2011_TEST_FALLBACK_PREFILL_MB=<MB>: at the first ask (or the loader's first file - model_mem.cpp), that
+// much of the fallback memory is taken and never given back, in 16 MB virtual blocks - a full fallback as the move
+// packs of report 74b75f made it, without them. Under g_fallback_mutex.)
+void PrefillLocked() {
+  static bool prefilled = false;
+  if (prefilled || !g_memory) return;
+  prefilled = true;
+  const char* v = std::getenv("SVR2011_TEST_FALLBACK_PREFILL_MB");
+  if (!v || !*v) return;
+  uint32_t left = uint32_t(std::strtoul(v, nullptr, 10)) << 20;
+  while (left) {
+    const uint32_t chunk = std::min(left, 16u << 20);
+    const uint32_t p = g_memory->SystemHeapAlloc(chunk, 0x1000, rex::memory::kSystemHeapVirtual);
+    if (!p) break;
+    g_fallback[p] = chunk;
+    g_fallback_bytes += chunk;
+    left -= chunk;
+  }
+  g_fallback_blocks = uint32_t(g_fallback.size());
+  REXLOG_INFO("[svr2011] fallback: test - {:.1f} MB taken up front (SVR2011_TEST_FALLBACK_PREFILL_MB)",
+              g_fallback_bytes / 1048576.0);
+}
+}  // namespace
+
+void FallbackPrefill() {
+  std::lock_guard lock(g_fallback_mutex);
+  PrefillLocked();
+}
+
 // (the file loader's cache, model_mem.cpp: a file that never fits in its heap - the same fallback memory, its
 // blocks freed by the same hook)
 // (logged at each 16 MB step up and at every refusal, so a report shows how near the cap a match came)
 uint32_t FallbackBlock(uint32_t size, bool cpu, uint32_t align) {
   if (!g_memory || !size) return 0;
   std::lock_guard lock(g_fallback_mutex);
+  PrefillLocked();
   if (g_fallback_bytes + size > kFallbackMax) {
     static int told = 0;
     if (told++ < 10 || told % 1000 == 0)
@@ -258,6 +295,13 @@ uint32_t ModelPageLimit() {
 uint32_t FallbackBytesInUse() {
   std::lock_guard lock(g_fallback_mutex);
   return g_fallback_bytes;
+}
+
+std::vector<std::pair<uint32_t, uint32_t>> FallbackBlockList() {
+  std::lock_guard lock(g_fallback_mutex);
+  std::vector<std::pair<uint32_t, uint32_t>> v(g_fallback.begin(), g_fallback.end());
+  std::sort(v.begin(), v.end());
+  return v;
 }
 
 bool InFallbackBlock(uint32_t address) {

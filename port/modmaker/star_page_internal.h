@@ -37,6 +37,8 @@ struct StarProject {
   std::wstring attires[4];        // [1..3]: attires 2-4 from other model pacs (their first attire)
   char attire_names[4][32] = {};  // [1..3]: their names on CHANGE ATTIRE ("" = ATTIRE N)
   int attire_entrance[4] = {-1, -1, -1, -1};  // [1..3]: attire<N>_entrance= (-1: the superstar's entrance)
+  int attire_music[4] = {-1, -1, -1, -1};     // [1..3]: attire<N>_music= (a game theme 1-253; -1: the superstar's)
+  int attire_titantron[4] = {-1, -1, -1, -1}; // [1..3]: attire<N>_titantron= (a game titantron; -1: the superstar's)
   // attires removed (suggestion 04d611): the slots (2-4) in the order they were removed - the later ones move down
   // one each time (the game counts attires in order). Those in the model pac are cut from it at Save (PacRemoveAttire).
   // attire_cuts_model: the model they were made on (another model picked: they don't apply)
@@ -60,6 +62,7 @@ struct StarProject {
   // the SvR 2010-style extras (the game: superstar_mods.cpp)
   int pose = -1;                  // pose=<motion id>: the select / VS panel's pose (-1: the style's)
   int music = 0;                  // music= : a theme of the game's own (its music id 1-253) instead of a song file; 0 = none
+  int titantron = 0;              // titantron= : a titantron movie of the game's own (movies\titantron\<id>.bik) instead of a file; 0 = none
   int entrance = -1;              // entrance= number (-1: the style's); a superstar's id, or 535 (Jeff Hardy's, unused)
   int victory = -1;               // victory= scene (-1: the game's; Victories())
   std::wstring victory_song;      // victory_song= his music when he wins (none: his theme)
@@ -115,6 +118,8 @@ bool EntrancePicker(const char* label, int& value, const char* none, float width
 void ThemeGainRow();
 // "A game theme...": the game's own themes by superstar, each with a play button; sets g_star.music.
 void StockThemeRow();
+// "A game titantron...": the game's own entrance movies by superstar, each with a preview; sets g_star.titantron.
+void StockTronRow();
 std::string StockThemeName(int music);  // the superstars whose theme it is
 void SaveMod();
 void Install(bool start);

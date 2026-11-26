@@ -111,7 +111,7 @@ const TestMatch& Config() {
       } else if (key == "ports") {
         std::istringstream list(value);
         std::string n;
-        while (std::getline(list, n, ',')) m.ports.push_back(std::clamp(std::atoi(n.c_str()), -1, 3));
+        while (std::getline(list, n, ',')) m.ports.push_back(std::clamp(std::atoi(n.c_str()), -1, 9));  // (9: as he is)
       } else if (key == "exact") {
         m.exact = value == "1";
       } else if (key == "min") {
@@ -222,6 +222,15 @@ REX_HOOK_RAW(sub_828BC5E8) {
     for (uint32_t i = 0; i < kMaxPeople; ++i) picked_count += Rd32(base + ctx.r3.u32 + kSlots + i * kSlotSize + 8) != kNoPick;
   if (Applies() && ctx.r3.u32 && picked_count >= m.min_people) {
     const uint32_t match = ctx.r3.u32;
+    // Test aid SVR2011_TEST_MATCH_TITLE=<title>: a title match on it, as the select screen's "TITLE MATCH?" sets it
+    // (sub_82735910(setup, title, 1); the setup at 0x82EDE630) - a new title's (32..) belt hand-over at the end
+    if (const char* t = std::getenv("SVR2011_TEST_MATCH_TITLE")) {
+      const auto saved = ctx;
+      ctx.r3.u64 = Rd32(base + 0x82EDE630u), ctx.r4.u64 = uint32_t(std::atoi(t)), ctx.r5.u64 = 1;
+      if (ctx.r3.u32) sub_82735910(ctx, base);
+      ctx = saved;
+      REXLOG_INFO("test match: a title match on title {}", std::atoi(t));
+    }
     std::string done;
     for (uint32_t i = 0; i < m.people.size(); ++i) {
       // (CAW<N>: the Created Superstar in save slot N, character id N - not
@@ -288,11 +297,14 @@ REX_HOOK_RAW(sub_828BC5E8) {
       }
       // (a CPU: slot -8 1 and slot -4's low bits 6 - the character's +1152, the pad that plays him; the select
       // screen's CPU picks have 6. With -8 alone person 0 kept pad 0: an idle player in "CPU vs CPU" tests)
-      const auto cpu = [&] { slot[-8] = 1, slot[-4] = uint8_t((slot[-4] & ~7) | 6); };
+      // (and slot +4, 1: the people record's +12, which the character's controller object takes as "an AI runs for
+      // him" - sub_82195E08 -> sub_827EB498's r6 -> its +64, the AI thread's gate (sub_827EB728). Without it person 0
+      // of a cpu=all match stood still: no_ai, 13 Nov)
+      const auto cpu = [&] { slot[-8] = 1, slot[-4] = uint8_t((slot[-4] & ~7) | 6), slot[4] = 1; };
       if (m.all_cpu) cpu();  // (cpu=all: the picks too)
       if (i < m.ports.size()) {  // (ports=: the controller - the CPU, else slot -4's low bits the player)
         if (m.ports[i] < 0) cpu();
-        else slot[-8] = 0, slot[-4] = uint8_t((slot[-4] & ~7) | m.ports[i]);
+        else if (m.ports[i] <= 3) slot[-8] = 0, slot[-4] = uint8_t((slot[-4] & ~7) | m.ports[i]);  // (9: left as he is - a LAN match's players)
       }
       // Online (a LAN test, tools/dev/svrtest_lan.ps1): a player's slot carries the lobby's whole person record
       // (+56 its flag, the record at +92 - sub_828B90F8) and two 112-byte entries (+2040 / +2044 their flags -

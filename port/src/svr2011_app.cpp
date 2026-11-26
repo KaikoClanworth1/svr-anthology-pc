@@ -38,8 +38,10 @@
 #include <rex/input/input_system.h>
 
 #include "achievements_page.h"
+#include "cpu_smart.h"
 #include "jukebox.h"
 #include "backgrounds_page.h"
+#include "stock_looks_page.h"
 #include "report_page.h"
 #include "weapons_page.h"
 #include "title_mods.h"
@@ -116,6 +118,8 @@
 #include "online_chat.h"
 #include "mod_transfer.h"
 #include "p2p.h"
+#include "extra_universe.h"
+#include "universe_edit.h"
 #include "universe_mods.h"
 #include "universe_welcome.h"
 #include "util.h"
@@ -893,6 +897,7 @@ void Svr2011App::OnConfigureFonts(ImFontAtlas* atlas) {
   svr2011::SetAchievementsPageFonts(menu, title ? title : menu);
   svr2011::SetJukeboxPageFonts(menu, title ? title : menu);
   svr2011::SetBackgroundsPageFonts(menu, title ? title : menu);
+  svr2011::SetStockLooksPageFonts(menu, title ? title : menu);
   svr2011::SetWeaponsPageFonts(menu, title ? title : menu);
   svr2011::SetReportPageFonts(menu, title ? title : menu);
   svr2011::SetMatchHudFonts(menu, title ? title : menu);
@@ -929,7 +934,7 @@ void Svr2011App::OnPostLoadXexImage() {
                      "frame_rate full_speed unlock_30fps "
                      "process_priority"},
         {"effects", "depth_of_field motion_blur soft_filter"},
-        {"gameplay", "replays managers_tile mixed_gender_matches caw_logos_anywhere caw_face_per_attire unlock_everything user_language per_mod_saves"},
+        {"gameplay", "replays managers_tile mixed_gender_matches caw_logos_anywhere caw_face_per_attire blood_all unlock_everything user_language per_mod_saves"},
         {"input", "input_backend mnk_mode touch_controls touch_auto_layout vibration device_vibration pad_map_p1 pad_map_p2 pad_map_p3 pad_map_p4"},
         {"audio", "audio_backend audio_mute"},
         {"online", "online_enabled online_server"},
@@ -1161,6 +1166,7 @@ void Svr2011App::OnPostLoadXexImage() {
   svr2011::SetSuperstarModsSaves(g_saves);  // (a fetched mod's id as the save file has it)
   svr2011::InstallSuperstarMods(runtime()->memory(), runtime()->file_system());
   svr2011::InstallUniverseWelcome(g_saves, g_user_data);  // (the Universe welcome kept as seen once accepted)
+  svr2011::InstallExtraUniverse(runtime()->memory(), g_saves);  // (Extra Universe Mode: the week plan - extra_universe.h)
   svr2011::InstallUniverseMods(runtime()->memory(), g_saves);  // (the mods' WWE Universe side table: after the mods)
   svr2011::KeepWindowAlive();
   svr2011::InstallCrowdSigns(runtime()->memory());  // (after the superstar mods: their signs)
@@ -1177,6 +1183,9 @@ void Svr2011App::OnPostLoadXexImage() {
         static_cast<rex::input::InputSystem*>(runtime()->input_system()));
     svr2011::InstallJukeboxPage(imgui_drawer(), static_cast<rex::input::InputSystem*>(runtime()->input_system()));
     svr2011::InstallBackgroundsPage(imgui_drawer(), static_cast<rex::input::InputSystem*>(runtime()->input_system()));
+    svr2011::InstallUniverseEdit(runtime()->memory(), static_cast<rex::input::InputSystem*>(runtime()->input_system()));  // (EDIT UNIVERSE in the hub)
+    svr2011::InstallStockLooksPage(imgui_drawer(), static_cast<rex::input::InputSystem*>(runtime()->input_system()),
+                                   runtime()->memory());  // (CREATE MODES -> SUPERSTAR LOOKS: stock_looks_page.h)
     svr2011::InstallWeaponsPage(imgui_drawer(), static_cast<rex::input::InputSystem*>(runtime()->input_system()));
     svr2011::InstallReportPage(imgui_drawer(), immediate_drawer(), window(),
                                static_cast<rex::input::InputSystem*>(runtime()->input_system()), runtime()->memory(),
@@ -1216,6 +1225,7 @@ void Svr2011App::OnPostLoadXexImage() {
   svr2011::InstallOnlineMods(runtime()->memory());  // (superstar / arena mods in online lobbies)
   svr2011::InstallModTransfer();  // (the host's mods to joiners who lack them, P2P: mod_transfer.h)
   svr2011::InstallOnlineChat();  // (lobby chat longer than the game's)
+  svr2011::InstallSmartCpu();  // (the CPU's AI levers: read, and in the sessions this game hosts - cpu_smart.h)
 
   // Developer aid: SVR2011_DUMP_IMAGE=<file> writes the loaded (decrypted,
   // decompressed) executable image for analysis tools (port/tools/).

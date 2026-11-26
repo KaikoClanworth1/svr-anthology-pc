@@ -28,6 +28,11 @@ void InstallSuperstarMods(rex::memory::Memory* memory, rex::filesystem::VirtualF
 // packages (their pac\ch\ch<id>_dlcNN.pac: the DLC superstars' attires and DLC attires of disc superstars count
 // as the superstar's own; an attire mod replacing one of those is mounted as a guest pac, LoadAttireMods).
 void PrepareAttirePacks(const std::filesystem::path& game, const std::filesystem::path& dlc_root);
+// Stock looks (stock_looks.h): Mods\StockLooks\looks.txt -> Mods\SuperstarOverlay\stocklooks\<look>\ packs (a
+// pacentry line each), merged with the attire mods' packs. Called by InstallMovePacks after PrepareAttirePacks.
+void PrepareStockLooks(const std::filesystem::path& game);
+// The looks in use (their ids: "<superstar>_a<attire>_<hash>"), for the online mod set.
+std::vector<std::string> StockLookIds();
 // Before the Custom Movies folder is mounted (its device lists the files
 // once): the mods' entrance movies are copied into it.
 void CopySuperstarMovies(const std::filesystem::path& movies);
@@ -80,6 +85,18 @@ std::filesystem::path SuperstarModsSavesDir();
 // The game's text for string id (menu_hooks.cpp's lookup): a mod's attire
 // names, else 0.
 uint32_t SuperstarModString(uint32_t id);
+
+// CREATE AN ENTRANCE's EASY / ADVANCED popup (sub_8245E6B8 built it for `screen` less than `secs` ago): the per-attire
+// entrance research's string log (menu_hooks.cpp, SVR2011_TEST_STRING_LOG=popup) asks while it is up.
+bool CaePopupRecent(uint32_t* screen, double secs);
+// Once a pad read (frame_rate.cpp): CREATE AN ENTRANCE's save of attire 2-4 caught in the profile and moved to
+// attires.bin (per-attire entrances), the profile keeping attire 1's entrance.
+void AttireSaveWatch();
+// Test aid SVR2011_TEST_CAE_SPRITES=<file>: the EASY / ADVANCED popup's sprite groups written once (frame_rate.cpp).
+void CaePopupSpriteDump(uint8_t* base);
+// Once a pad read (frame_rate.cpp): while CREATE AN ENTRANCE's popup is up, it is drawn as the game's 3-row popup
+// with the ATTIRE row (cae_attire.h); the game's own sprites back when it closes.
+void CaeAttireSprites(uint8_t* base);
 // Another pac in Mods/SuperstarOverlay to mount with the mods' (media mods);
 // before InstallSuperstarMods.
 void AddOverlayMount(const std::string& file);
@@ -88,5 +105,8 @@ void AddOverlayMount(const std::string& file);
 void CaePicked(uint32_t id);
 void CaeSceneAsked();
 void CaeMenuLoads();
+
+// The installed staff mods of a role ("referee" / "ring_announcer"): (folder, name), as loaded at start.
+std::vector<std::pair<std::string, std::string>> StaffModsOf(const std::string& role);
 
 }  // namespace svr2011

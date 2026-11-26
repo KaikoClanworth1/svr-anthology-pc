@@ -125,6 +125,9 @@ void UploadChanging(const Context& ctx);
 // match's arena, superstars and menus otherwise stay in memory for good; a used one is uploaded again).
 // Phones only (memory); SVR2011_TEST_TEXTURE_EVICT=1 / 0 turns it on or off anywhere (tests).
 void EvictUnused(const Context& ctx);
+// The game unloaded a scene (a match's end; any thread): with native_cleanup_at_match_end EvictUnused lets go of
+// what no draw used since, a moment later.
+void SceneUnloaded();
 
 struct Stats {
   uint32_t textures = 0;     // resident
@@ -136,6 +139,9 @@ struct Stats {
   uint32_t reduced = 0;         // textures with levels left out (texture quality)
   uint32_t hashes = 0, uploads_total = 0;
   double hash_ms = 0, upload_ms = 0, convert_ms = 0;  // convert: of upload_ms
+  // Content hashes at upload (texture packs, dumps, kept sizes - texture_packs.h) and their time (of upload_ms).
+  uint32_t content_hashes = 0;
+  double content_ms = 0;
 };
 // The accumulated performance counters (and resets them).
 Stats TakePerf();

@@ -67,6 +67,11 @@ CUTOUT_TRIS = 0.15   # an opaque-drawn mesh with more triangle middles on see-th
 # body (a report: legs gone, holes in the torso, boots as outlines) drew that body see-through.
 BLEND_SOLID_TRIS = 0.9
 BLEND_SOLID_MIN = 8
+# ... nor one whose texture's alpha is never solid: SYM's tops, trunks and arms carry a gloss level there (Jeff Hardy's
+# tank top 0-66, his pants 20, his arms 30 - report 686be2), not opacity. Alpha is opacity only when the texture
+# reaches half (128) and isn't nearly all in-between (no texel above 240 and over 90% between 16 and 240: a level).
+OPACITY_MIN_MAX = 128
+OPACITY_LEVEL_SHARE = 0.9
 
 # a bone's segment: bone -> the child it points at (2011 names). Not the neck (kubi -> atama): the PS2 head joint
 # isn't where 2011's is (HCTP / SYM: low and back, at the neck's base), so turning the neck onto 2011's neck line tipped
@@ -710,7 +715,80 @@ def pose(nodes):
             if np.linalg.norm(src) > 1e-6 and np.linalg.norm(dst) > 1e-6:
                 R = align(src / np.linalg.norm(src), dst / np.linalg.norm(dst)) @ Dp
         D.append(R)
+    hang_hair(nodes, D, Q)
     return D, Q
+
+
+def hang_hair(nodes, D, Q):
+    """a hair chain bound standing up (kamiNN -> kamiNN_00 -> ...; PS2 up = -y) turned to hang down and back. The PS2
+    game's hair physics drops it; 2011 holds a PS2 port's hair still on the head, so it stood up all match (report d69b55:
+    SYM Jeff Hardy's third attire, model 0134 - the only such chains in 1055 on the SYM / HCTP / 2004 / JBI discs, all
+    others hang). The chain past its first joint turns about that joint onto its direction mirrored top to bottom."""
+    kids = {}
+    for i, nd in enumerate(nodes):
+        kids.setdefault(nd['parent'], []).append(i)
+    for i, nd in enumerate(nodes):
+        if not nd['name'].lower().startswith('kami') or nd['name'] in B11 or not kids.get(i):
+            continue
+        if nd['parent'] < 0 or nodes[nd['parent']]['name'].lower().startswith('kami'):
+            continue   # (a chain's root only: its parent is the head)
+        piv = kids[i][0]
+        tip = piv
+        while kids.get(tip):
+            tip = kids[tip][0]
+        v = Q[tip] - Q[piv]
+        if np.linalg.norm(v) < 1e-6:
+            continue
+        d = v / np.linalg.norm(v)
+        if d[1] > -0.5:
+            continue   # (not standing up)
+        R = align(d, np.array([d[0], -d[1], d[2]]))
+        sub, stack = [], [piv]
+        while stack:
+            k = stack.pop()
+            sub.append(k)
+            stack += kids.get(k, [])
+        c = Q[piv].copy()
+        for k in sub:
+            Q[k] = c + R @ (Q[k] - c)
+            D[k] = R @ D[k]
+
+
+WEIGHT_HELPER = re.compile(r'(.+)_w\d+$')
+
+
+def weight_helpers(body):
+    """JBI's weight helpers ("l_ninoude_w00": a node at l_ninoude's joint, a child of l_ninoude's parent, every vertex
+    on it weighted 1.0) -> {node: ((node, share), ...)}. Folded into their parent they left the vertices they carry -
+    most of the upper arm, forearm, knee - on the collarbone / upper arm / thigh: arms bent and twisted at the elbows
+    (report d69b55). A helper whose vertices sit past the joint goes to the bone it names; one at or before the joint
+    is shared half and half with the parent (a blend helper)."""
+    nodes = body['nodes']
+    idx = {nd['name']: i for i, nd in enumerate(nodes)}
+    P = [nd['world'][3, :3] for nd in nodes]
+    acc = {}
+    for m in body['meshes']:
+        for v, inf in zip(m['pos'], m['infl']):
+            for n, w in inf:
+                a = acc.setdefault(n, [0.0, np.zeros(3)])
+                a[0] += w
+                a[1] += w * v
+    out = {}
+    for i, nd in enumerate(nodes):
+        mt = WEIGHT_HELPER.match(nd['name'])
+        if not mt or nd['name'] in B11 or mt.group(1) not in B11 or mt.group(1) not in idx:
+            continue
+        b = idx[mt.group(1)]
+        if b >= i or nd['parent'] < 0:
+            continue
+        share = 1.0
+        bp = nodes[b]['parent']
+        if bp >= 0 and i in acc and acc[i][0] > 0:
+            seg = P[b] - P[bp]
+            if np.linalg.norm(seg) > 1e-6 and np.dot(acc[i][1] / acc[i][0] - P[b], seg) <= 0.05 * np.linalg.norm(seg):
+                share = 0.5
+        out[i] = ((b, share),) if share >= 1.0 else ((b, share), (nd['parent'], 1.0 - share))
+    return out
 
 
 def part_nodes(part, body):
@@ -731,6 +809,7 @@ def build_model(body, parts, tex, out_dir, template, tag, old_materials=False):
     names11, folded = map_names(body['nodes'])
     D, Q = pose(body['nodes'])
     P = [nd['world'][3, :3] for nd in body['nodes']]
+    helpers = weight_helpers(body)
     # textures used -> png
     def see_through(name, uvs, tris):
         """an opaque-drawn mesh that is a cut-out all the same (SvR 2004 on alpha-test every mesh: the 2007 Rock's
@@ -755,6 +834,16 @@ def build_model(body, parts, tex, out_dir, template, tag, old_materials=False):
         h, w = al.shape
         mids = [((uvs[i][0] + uvs[j][0] + uvs[k][0]) / 3, (uvs[i][1] + uvs[j][1] + uvs[k][1]) / 3) for i, j, k in tris]
         return sum(1 for u, v in mids if al[int(v * h) % h, int(u * w) % w] < 16) / len(mids)
+
+    def alpha_is_opacity(name):
+        """whether a texture's alpha can be opacity at all (OPACITY_MIN_MAX / OPACITY_LEVEL_SHARE); no texture: yes"""
+        img = tex.get(name.lower())
+        if img is None:
+            return True
+        al = img[..., 3]
+        if int(al.max()) < OPACITY_MIN_MAX:
+            return False
+        return not (float((al > 240).mean()) < 0.01 and float(((al >= 16) & (al <= 240)).mean()) > OPACITY_LEVEL_SHARE)
 
     def cutout(sub):
         """whether a PS2 submesh is drawn blended (hair cards, hair lines, laces): its material's flags (u32 at
@@ -805,12 +894,14 @@ def build_model(body, parts, tex, out_dir, template, tag, old_materials=False):
             for v, inf in enumerate(m['infl']):
                 tot = sum(w for _, w in inf) or 1.0
                 ws = {}
-                for node, w in inf:
-                    n = nmap[node] if nmap is not None else node
-                    n = min(max(n, 0), len(body['nodes']) - 1)
-                    V[v] += (w / tot) * (Q[n] + D[n] @ (m['pos'][v] - P[n]))
-                    N[v] += (w / tot) * (D[n] @ m['nrm'][v])
-                    ws[names11[n]] = ws.get(names11[n], 0.0) + w / tot
+                for node, w0 in inf:
+                    n0 = nmap[node] if nmap is not None else node
+                    n0 = min(max(n0, 0), len(body['nodes']) - 1)
+                    for n, f in helpers.get(n0, ((n0, 1.0),)):
+                        w = w0 * f
+                        V[v] += (w / tot) * (Q[n] + D[n] @ (m['pos'][v] - P[n]))
+                        N[v] += (w / tot) * (D[n] @ m['nrm'][v])
+                        ws[names11[n]] = ws.get(names11[n], 0.0) + w / tot
                 infl.append(ws)
             # one output mesh per texture
             for si, sub in enumerate(m['subs']):
@@ -850,6 +941,10 @@ def build_model(body, parts, tex, out_dir, template, tag, old_materials=False):
                         clear_share(tname, uvs, tris) >= BLEND_SOLID_TRIS:
                     blended = False   # (its texture's alpha isn't opacity: BLEND_SOLID_TRIS)
                     solid_blended.append('%s (%s, %d triangles)' % ('%s_m%d_%d' % (src['name'] or tag, mi, si), tname, len(tris)))
+                elif blended and old_materials and not alpha_is_opacity(tname):
+                    blended = False   # (its texture's alpha is a gloss level, never solid: OPACITY_MIN_MAX)
+                    solid_blended.append('%s (%s, %d triangles, alpha a level)' % (
+                        '%s_m%d_%d' % (src['name'] or tag, mi, si), tname, len(tris)))
                 kind = 'eye' if 'eye' in tname.lower() else 'hair' if blended or (not old_materials and see_through(tname, uvs, tris)) else 'skin'
                 mesh = dict(name='%s_m%d_%d' % (src['name'] or tag, mi, si), kind=kind, positions=pos, normals=nrm,
                             uvs=uvs, bones=bones, weights=wts, triangles=tris, _tex=tname, _spec=spec_of(sub))

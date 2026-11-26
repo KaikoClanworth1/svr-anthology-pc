@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,9 @@
 #include <windows.h>
 #endif
 
+REXCVAR_DEFINE_BOOL(native_cleanup_at_match_end, false, "GPU",
+                    "Native renderer, phones: a match's textures are let go as soon as the match is unloaded "
+                    "(false: when nothing drew them for a minute). The next match uploads its own again.");
 REXCVAR_DEFINE_BOOL(native_mat_fix, true, "GPU",
                     "Native renderer: the stock ring mats without their light bands (rows of light patches in "
                     "the game's mat art; false: the original). Applies from the next arena.");
@@ -194,6 +198,10 @@ struct Entry {
   std::shared_ptr<const texture_packs::Replacement> ready;
   bool replaced = false;
   bool written = false;  // a resolve was written back over its data (GuestWritten): checked at its next use
+  // Run-time overrides (texture_packs::SetOverride): its content hash, and the override counters it was uploaded
+  // under - when the hash's own counter moves, it is uploaded again.
+  uint64_t content = 0;
+  uint32_t override_gen = 0, override_stamp = 0;
 };
 
 rex::memory::Memory* g_memory = nullptr;
@@ -1008,22 +1016,39 @@ bool Upload(const Context& ctx, const xenos::xe_gpu_texture_fetch_t& fetch, uint
   // once the file is read). (SVR2011_TEXTURE_HASH_LOG: each new texture's hash)
   static const bool hash_log = std::getenv("SVR2011_TEXTURE_HASH_LOG") != nullptr;
   const bool mat_shape = width == 256 && height == 1024 && format == TF::k_DXT4_5 && REXCVAR_GET(native_mat_fix);
+  e.content = 0;  // (set again below when this upload is hashed: it always describes what the entry holds)
   if ((!reuse || e.changes <= kPackChanges) && dimension == 0 && array_size == 1 && !is_3d && !is_cube &&
-      !pad_candidate && base_page && (hash_log || texture_packs::Active() || mat_shape)) {
+      (!pad_candidate || texture_packs::OverrideGeneration()) && base_page &&
+      (hash_log || texture_packs::HashFor(width, height) || mat_shape)) {  // (a pad pictures' size: hashed once run-time overrides are in use)
     const char* tag = PackFormat(format);
     if (tag || hash_log) {
       thread_local std::vector<uint8_t> blocks;
+      const auto content_from = std::chrono::steady_clock::now();
       const uint64_t h = ContentHash(fetch, layout, base_page, width, height, gbw, gbh, bpb, mask, blocks);
+      ++g_stats.content_hashes;
+      g_stats.content_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - content_from).count();
       if (hash_log) {
         REXLOG_INFO("texture hash {:016x} format {} {}x{} levels {} tiled {} endian {} base {:08X}", h,
                     uint32_t(format), width, height, guest_levels, uint32_t(fetch.tiled),
                     uint32_t(fetch.endianness), base_page << 12);
       }
-      if (tag && h && texture_packs::WantDump(h))
-        texture_packs::Dump(h, width, height, DumpPixels(blocks, format, width, height, fetch.swizzle), tag);
+      // (a dump, a copy - texture_packs' KeepCopy, a stock show's look - or both: decoded once)
+      const bool want_dump = tag && h && texture_packs::WantDump(h);
+      const bool want_copy = tag && h && texture_packs::WantCopy(h);
+      if (want_dump || want_copy) {
+        std::vector<uint8_t> pixels = DumpPixels(blocks, format, width, height, fetch.swizzle);
+        if (want_copy && want_dump) texture_packs::Copy(h, width, height, pixels);
+        else if (want_copy) texture_packs::Copy(h, width, height, std::move(pixels));
+        if (want_dump) texture_packs::Dump(h, width, height, std::move(pixels), tag);
+      }
+      if (tag && h) {
+        e.content = h;
+        e.override_gen = texture_packs::OverrideGeneration();
+        e.override_stamp = e.override_gen ? texture_packs::OverrideStamp(h) : 0;  // (no override ever: no lock)
+      }
       if (tag && h && e.changes <= kPackChanges) {
         e.ready = nullptr;
-        e.pending = texture_packs::Active() && texture_packs::Find(h, &e.ready) != texture_packs::Lookup::kNone ? h : 0;
+        e.pending = texture_packs::HashFor(width, height) && texture_packs::Find(h, &e.ready, pad_candidate) != texture_packs::Lookup::kNone ? h : 0;
         // (a stock ring mat, no pack of its own for it: the evened-out one)
         if (mat_shape && StockMat(h) && !e.pending) {
           e.ready = EvenMat(DumpPixels(blocks, format, width, height, fetch.swizzle), width, height);
@@ -1491,6 +1516,29 @@ uint32_t Texture(const Context& ctx, const uint32_t fetch_dwords[6], uint32_t di
       e.interval = uint32_t(std::min<uint64_t>(uint64_t(e.interval) * 2, kRecheckFrames));
     }
   }
+  // A run-time override set, changed or cleared for this texture: uploaded again - the upload finds the override,
+  // or the game's own texture once it is cleared.
+  if (e.content && e.override_gen != texture_packs::OverrideGeneration()) {
+    e.override_gen = texture_packs::OverrideGeneration();
+    if (const uint32_t stamp = texture_packs::OverrideStamp(e.content); stamp != e.override_stamp) {
+      e.override_stamp = stamp;
+      if (e.view) ctx.retire(std::move(e.view));
+      if (e.resource && !IsPadPicture(e.resource)) ctx.retire(std::move(e.resource));
+      e.resource = nullptr;
+      g_resident_bytes -= std::min(g_resident_bytes, e.bytes);
+      e.bytes = 0;
+      if (e.skip) g_reduced -= std::min<uint32_t>(g_reduced, 1);  // (Upload counts it again - as EvictUnused)
+      e.skip = 0;
+      // (a new slot, whatever it was: frames in flight still sample the old one, and the upload fills a new
+      // resource - a kept slot would show them a resource not filled yet. One slot per override change.)
+      e.srv = UINT32_MAX;
+      e.replaced = false;
+      e.pending = 0;
+      e.ready = nullptr;
+      ++g_generation;
+      Upload(ctx, fetch, dimension, e);
+    }
+  }
   // A pack's texture, once read.
   if (e.pending && e.changes <= kPackChanges) {
     if (!e.ready && texture_packs::Find(e.pending, &e.ready) == texture_packs::Lookup::kNone) e.pending = 0;
@@ -1541,7 +1589,7 @@ uint32_t Sampler(const Context& ctx, const uint32_t fetch[6]) {
   std::memcpy(&tf, fetch, sizeof(tf));
   uint32_t skip = SkipLevels(tf);
   // (a pack's texture keeps its own levels)
-  if (skip && texture_packs::Active()) {
+  if (skip && g_replaced != 0) {  // (or a run-time override's)
     auto t = g_textures.find(TextureKey(fetch, 0));
     if (t != g_textures.end() && t->second.replaced) skip = 0;
   }
@@ -1709,8 +1757,17 @@ uint32_t ResidentCount() {
 // (the game's pages swapped out: its threads idle, frames 100-200 ms). A texture nothing has drawn for a minute
 // (another match's arena and superstars, a menu left) gives its host copy back; its entry and descriptor slot stay,
 // so its next use uploads it again into the same slot. Not one a texture pack is still reading in (pending).
-constexpr uint64_t kEvictUnusedFrames = 3600;  // (a minute at 60 fps; longer at a phone's 30)
+// Report 207688 (the same phone, 30 fps): the minute was counted in frames - two minutes at 30 fps, and "1 minute is
+// sometimes not enough" between matches. The minute is now the clock's (each pass notes its frame and time: the
+// frame of the newest pass a minute old or more is the limit), and with native_cleanup_at_match_end (the launcher's "Immediate memory cleanup") a scene's unload
+// (SceneUnloaded: the game freed its block heap - model_mem.cpp) lets go of everything not drawn since, a moment
+// later: the loading screen's own textures were drawn meanwhile and stay.
+constexpr auto kEvictUnused = std::chrono::seconds(60);
 constexpr uint64_t kEvictEveryFrames = 300;
+constexpr uint64_t kEvictSceneAfterFrames = 90;
+std::atomic<bool> g_scene_unloaded{false};
+
+void SceneUnloaded() { g_scene_unloaded.store(true, std::memory_order_relaxed); }
 
 void EvictUnused(const Context& ctx) {
   static const bool on = [] {
@@ -1731,13 +1788,32 @@ void EvictUnused(const Context& ctx) {
     return false;
 #endif
   }();
-  static uint64_t next = 0;
-  if (!on || g_no_cache || g_check_every_use || ctx.frame < next) return;
-  next = ctx.frame + kEvictEveryFrames;
+  static uint64_t next = 0, scene_frame = 0, scene_at = 0, old_frame = 0;
+  static std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>> passes;
+  if (!on || g_no_cache || g_check_every_use) return;
+  if (g_scene_unloaded.exchange(false, std::memory_order_relaxed) && REXCVAR_GET(native_cleanup_at_match_end)) {
+    scene_frame = ctx.frame;
+    scene_at = ctx.frame + kEvictSceneAfterFrames;
+  }
+  const bool scene = scene_at && ctx.frame >= scene_at;
+  if (!scene && ctx.frame < next) return;
+  if (!scene) {
+    next = ctx.frame + kEvictEveryFrames;
+    // (the frame the newest pass a minute old was at: what no draw used since then goes; 0 - nothing - until a
+    // pass is that old)
+    const auto now = std::chrono::steady_clock::now();
+    while (!passes.empty() && now - passes.front().first >= kEvictUnused) {
+      old_frame = passes.front().second;
+      passes.pop_front();
+    }
+    passes.emplace_back(now, ctx.frame);
+    if (!old_frame) return;
+  }
   uint32_t evicted = 0;
   uint64_t bytes = 0;
   for (auto& [key, e] : g_textures) {
-    if (!e.resource || e.pending || e.failed || ctx.frame < e.used_frame + kEvictUnusedFrames) continue;
+    if (!e.resource || e.pending || e.failed) continue;
+    if (e.used_frame >= (scene ? scene_frame : old_frame)) continue;
     if (e.view) ctx.retire(std::move(e.view));
     if (!IsPadPicture(e.resource)) ctx.retire(std::move(e.resource));
     e.resource = nullptr;
@@ -1754,9 +1830,11 @@ void EvictUnused(const Context& ctx) {
   }
   if (evicted) {
     ++g_generation;
-    REXLOG_INFO("native renderer: {} textures unused for a minute let go ({:.1f} MB); {:.1f} MB resident", evicted,
-                bytes / 1048576.0, g_resident_bytes / 1048576.0);
+    REXLOG_INFO("native renderer: {} textures {} let go ({:.1f} MB); {:.1f} MB resident", evicted,
+                scene ? "of the scene unloaded" : "unused for a minute", bytes / 1048576.0,
+                g_resident_bytes / 1048576.0);
   }
+  if (scene) scene_at = 0;
 }
 
 Stats TakePerf() {
@@ -1768,6 +1846,7 @@ Stats TakePerf() {
   g_stats.hash_bytes = g_stats.upload_bytes = 0;
   g_stats.hashes = g_stats.uploads_total = 0;
   g_stats.hash_ms = g_stats.upload_ms = g_stats.convert_ms = 0;
+  g_stats.content_hashes = 0, g_stats.content_ms = 0;
   return s;
 }
 

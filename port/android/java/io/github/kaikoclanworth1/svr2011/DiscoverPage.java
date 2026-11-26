@@ -61,8 +61,8 @@ import java.util.List;
 final class DiscoverPage {
     static final int kPerPage = 24, kTries = 6;
     static final int[] kBackoff = {2, 5, 10, 30};  // (seconds between tries; then 30 s each)
-    static final String[] kTypes = {"", "entrance", "superstar", "arena", "moveset"};
-    static final String[] kTypeNames = {"All types", "Entrance", "Superstar", "Arena", "Move-set"};
+    static final String[] kTypes = {"", "entrance", "superstar", "arena", "moveset", "show"};
+    static final String[] kTypeNames = {"All types", "Entrance", "Superstar", "Arena", "Move-set", "Show"};
     static final String[] kSorts = {"new", "updated", "popular", "name"};
     static final String[] kSortNames = {"Newest", "Recently updated", "Most downloaded", "Name"};
     static final String[] kSortNamesRated = {"Newest", "Recently updated", "Most downloaded", "Name", "Most upvoted"};  // (+ sort=upvotes while upvotes are on)
@@ -77,6 +77,7 @@ final class DiscoverPage {
     private ImageView picture_;
     private ProgressBar bar_;
     private int page_n_, total_, pic_;
+    private boolean toResults_;                     // (the search in flight was asked for by the player)
     private JSONObject cur_;                         // (the mod whose page is shown)
     private final Bitmap[] pics_ = new Bitmap[4];
     private final List<JSONObject> mods_list_ = new ArrayList<>();
@@ -86,7 +87,7 @@ final class DiscoverPage {
     private long lastVisit_;                        // (the previous visit: "Updated" since then)
     private LinearLayout owner_, edit_;             // (the player's own mod: its buttons; the edit form)
     private EditText eName_, eVersion_, eTags_, eDesc_;
-    private final CheckBox[] eTypes_ = new CheckBox[4];
+    private final CheckBox[] eTypes_ = new CheckBox[kTypes.length - 1];
     private boolean mine_, busy_;                   // (the server said it's the player's; a change is being sent)
     private String mineToken_ = "";                 // (the token the page was asked with)
     private String note_;                           // (what a change said: kept over the next page's "Looking…")
@@ -125,6 +126,7 @@ final class DiscoverPage {
         words_.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         words_.setOnEditorActionListener((v, id, e) -> {
             page_n_ = 0;
+            toResults_ = true;
             search();
             return true;
         });
@@ -136,6 +138,7 @@ final class DiscoverPage {
         Button go = a_.button("Search", LauncherActivity.kRed);
         go.setOnClickListener(v -> {
             page_n_ = 0;
+            toResults_ = true;
             search();
         });
         grid_.addView(go, a_.fullWidth(10));
@@ -144,10 +147,12 @@ final class DiscoverPage {
         next_ = a_.button("Next", LauncherActivity.kCard);
         prev_.setOnClickListener(v -> {
             if (page_n_ > 0) page_n_--;
+            toResults_ = true;
             search();
         });
         next_.setOnClickListener(v -> {
             page_n_++;
+            toResults_ = true;
             search();
         });
         grid_.addView(a_.pair(prev_, next_), a_.fullWidth(10));
@@ -373,7 +378,39 @@ final class DiscoverPage {
         });
     }
 
+    // After a search the player asked for (Search, Previous, Next): the tab scrolls to the mods when they
+    // are out of sight - on a short landscape screen (a Fold's cover screen) the list starts below the
+    // search card, and a new page's first mod is above the Next button.
+    // (Before the next frame is drawn, so after the new rows are laid out: a shorter last page moved the
+    // view to the page's end when the scroll was started earlier.)
+    void scrollToResults() {
+        final android.view.ViewTreeObserver o = list_.getViewTreeObserver();
+        o.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                android.view.ViewTreeObserver now = list_.getViewTreeObserver();
+                if (now.isAlive()) now.removeOnPreDrawListener(this);
+                if (grid_.getVisibility() != View.VISIBLE) return true;
+                View p = (View) list_.getParent();
+                while (p != null && !(p instanceof android.widget.ScrollView)) p = p.getParent() instanceof View ? (View) p.getParent() : null;
+                if (p == null) return true;
+                android.widget.ScrollView sv = (android.widget.ScrollView) p;
+                android.graphics.Rect at = new android.graphics.Rect(0, 0, list_.getWidth(), list_.getHeight());
+                sv.offsetDescendantRectToMyCoords(list_, at);
+                int top = Math.max(0, at.top - a_.dp(30));  // (the card's "MODS" heading too)
+                boolean above = top < sv.getScrollY();
+                boolean below = at.top + a_.dp(120) > sv.getScrollY() + sv.getHeight();
+                if (above || below) sv.scrollTo(0, top);
+                return true;
+            }
+        });
+        list_.invalidate();
+    }
+
     void listed(Answer r, int gen) {
+        if (toResults_) {
+            toResults_ = false;
+            scrollToResults();  // (runs once the rows below are laid out)
+        }
         list_.removeAllViews();
         mods_list_.clear();
         if (r.status != 200) {
@@ -991,7 +1028,7 @@ final class DiscoverPage {
         eDesc_.setMinLines(3);
         LinearLayout types = new LinearLayout(a_);
         types.setOrientation(LinearLayout.HORIZONTAL);
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < eTypes_.length; k++) {
             eTypes_[k] = new CheckBox(a_);
             eTypes_[k].setText(kTypeNames[k + 1]);
             eTypes_[k].setTextColor(LauncherActivity.kText);
@@ -1041,7 +1078,7 @@ final class DiscoverPage {
         eTags_.setText(tagText(m));
         eDesc_.setText(m.optString("description"));
         JSONArray ty = m.optJSONArray("types");
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < eTypes_.length; k++) {
             boolean on = false;
             for (int i = 0; ty != null && i < ty.length(); i++) on |= kTypes[k + 1].equals(ty.optString(i));
             eTypes_[k].setChecked(on);
@@ -1074,7 +1111,7 @@ final class DiscoverPage {
             String desc = eDesc_.getText().toString();
             if (!desc.equals(m.optString("description"))) body.put("description", desc);
             JSONArray types = new JSONArray();
-            for (int k = 0; k < 4; k++) if (eTypes_[k].isChecked()) types.put(kTypes[k + 1]);
+            for (int k = 0; k < eTypes_.length; k++) if (eTypes_[k].isChecked()) types.put(kTypes[k + 1]);
             if (types.length() == 0) {
                 a_.status("Choose the mod's type.");
                 return;

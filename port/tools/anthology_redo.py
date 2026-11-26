@@ -16,7 +16,8 @@ import sys
 HOOKED = {'sub_828C4060', 'sub_828C4140',  # (superstar_mods.cpp: the attire lookups)
           'sub_8245F1C0',                   # (managers.cpp: browsing)
           'sub_82734560',                   # (superstar_mods.cpp: the exhibition grid)
-          'sub_827374A0'}                   # (match_types.cpp: a match set up)
+          'sub_827374A0',                   # (match_types.cpp: a match set up)
+          'sub_825A6810'}                   # (extra_universe.cpp: a show's arena - A8's version ids)
 CHANGES = [
     # A3: a table of 80 entries of 40 bytes (count at +3200) -> 129 entries (count at +5160)
     ('A3', 'sub_828C40D0', [('ctx.r3.s64 = 3204;', 'ctx.r3.s64 = 5164;', 1),
@@ -258,7 +259,8 @@ def main():
         if fn not in found:
             sys.exit('anthology_redo: %s not in %s' % (fn, gen))
         body = redo_ids(cid, fn, found[fn], reg, original, slots)
-        lines += ['// %s (Yumboy11\'s versions)' % cid, 'REX_HOOK_RAW(%s) {' % fn, body.rstrip('\n'), '}', '']
+        head = 'extern "C" REX_FUNC(anth_%s) {' % fn if fn in HOOKED else 'REX_HOOK_RAW(%s) {' % fn
+        lines += ['// %s (Yumboy11\'s versions)' % cid, head, body.rstrip('\n'), '}', '']
     text = '\n'.join(lines) + '\n'
     if not os.path.exists(out) or open(out, encoding='utf-8').read() != text:
         open(out, 'w', encoding='utf-8', newline='\n').write(text)

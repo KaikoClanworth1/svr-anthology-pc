@@ -10,8 +10,10 @@
 //    (graphics_page.h, achievements_page.h) or closes the game.
 
 #include "anthology.h"
+#include "extra_universe.h"
 #include "frame_rate.h"
 #include "menu_hooks.h"
+#include "cae_steps.h"
 #include "thread_cpu.h"
 
 #if defined(_WIN32)
@@ -20,6 +22,7 @@
 #endif
 
 #include <cstdio>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -27,6 +30,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +48,7 @@
 #include "graphics_page.h"
 #include "jukebox.h"
 #include "backgrounds_page.h"
+#include "stock_looks_page.h"
 #include "report_page.h"
 #include "weapons_page.h"
 #include "discord_presence.h"
@@ -276,6 +281,7 @@ void ScriptMenuTable(const uint8_t* table, size_t size) {
 
 // (by its place, not its label: the label is in the player's language)
 bool InRoadToWrestleMania() { return g_main_row.load() == 2; }
+uint32_t MainMenuRow() { return g_main_row.load(); }
 
 uint32_t ScriptMenuSelects(uint32_t* group, uint32_t* row) {
   const uint32_t last = g_menu_selected.load();
@@ -382,7 +388,48 @@ std::string GameString(PPCContext& ctx, uint8_t* base, uint32_t id) { return Lab
 REX_EXTERN(__imp__sub_82153EF8);
 REX_HOOK_RAW(sub_82153EF8) {
   if (!g_string_manager) g_string_manager = ctx.r3.u32;  // (for the log's menu names)
+  // (test aid SVR2011_TEST_STRING_LOG=<lo>-<hi> (hex): each string id asked from a caller in that range, once per id and
+  // caller, with its text - which ids a screen draws; =popup: any caller while CREATE AN ENTRANCE's EASY / ADVANCED
+  // popup is up (its first 20 s), with the popup's state - its labels for the per-attire entrances)
+  static const char* const slog = std::getenv("SVR2011_TEST_STRING_LOG");
+  static const bool popup_mode = slog && !std::strcmp(slog, "popup");
+  static const auto range = [] {
+    unsigned lo = 0, hi = 0;
+    if (slog && !popup_mode) std::sscanf(slog, "%x-%x", &lo, &hi);
+    return std::make_pair(uint32_t(lo), uint32_t(hi));
+  }();
+  static thread_local bool in_log = false;
+  uint32_t popup = 0;
+  const bool want = popup_mode ? svr2011::CaePopupRecent(&popup, 20.0)
+                               : range.second && uint32_t(ctx.lr) >= range.first && uint32_t(ctx.lr) < range.second;
+  if (popup_mode && popup) {  // (the popup's state as it changes: the cursor, LEFT / RIGHT, its closing)
+    static std::array<uint32_t, 6> last{};
+    const std::array<uint32_t, 6> now{popup, Be32(base + popup + 72), Be32(base + popup + 76), Be32(base + popup + 80),
+                                      Be32(base + popup + 84), Be32(base + popup + 100)};
+    if (now != last)
+      REXLOG_INFO("[svr2011] string log: popup {:08X} now +72 {} +76 {} +80 {} +84 {} +100 {}", now[0], now[1], now[2],
+                  now[3], now[4], now[5]);
+    last = now;
+  }
+  if (want && !in_log) {
+    static std::set<uint64_t> seen;
+    if (seen.insert(uint64_t(ctx.r4.u32) << 32 | uint32_t(ctx.lr)).second) {
+      in_log = true;
+      const std::string t = LabelText(ctx, base, ctx.r4.u32);
+      in_log = false;
+      if (popup)
+        REXLOG_INFO("[svr2011] string log: id {} from {:08X}: \"{}\" (popup +72 {} +76 {} +80 {} +84 {} +100 {})", ctx.r4.u32,
+                    uint32_t(ctx.lr), t, Be32(base + popup + 72), Be32(base + popup + 76), Be32(base + popup + 80),
+                    Be32(base + popup + 84), Be32(base + popup + 100));
+      else
+        REXLOG_INFO("[svr2011] string log: id {} from {:08X}: \"{}\"", ctx.r4.u32, uint32_t(ctx.lr), t);
+    }
+  }
   if (const uint32_t s = svr2011::TitleModString(ctx, base)) {  // (title mods' names: title_mods.h)
+    ctx.r3.u64 = s;
+    return;
+  }
+  if (const uint32_t s = svr2011::ExtraUniverseString(base, ctx.r4.u32)) {  // (extra_universe.h: a custom show's name)
     ctx.r3.u64 = s;
     return;
   }
@@ -395,6 +442,10 @@ REX_HOOK_RAW(sub_82153EF8) {
     return;
   }
   if (const uint32_t s = svr2011::SuperstarModString(ctx.r4.u32)) {  // (arenas branch: superstar_mods.h)
+    ctx.r3.u64 = s;
+    return;
+  }
+  if (const uint32_t s = svr2011::StockLooksString(ctx.r4.u32)) {  // (CREATE MODES -> SUPERSTAR LOOKS)
     ctx.r3.u64 = s;
     return;
   }
@@ -533,7 +584,8 @@ REX_HOOK_RAW(sub_82447210) {
       label = LabelText(ctx, base, it->second);
     REXLOG_INFO("[svr2011] menu select: {}{}group {:X} row {}{}", label, label.empty() ? "" : " (", group, cursor,
                 label.empty() ? "" : ")");
-    svr2011::LoadWatchMenuSelect(label.c_str());
+    svr2011::LoadWatchMenuSelect(label.c_str(), group, cursor);
+    svr2011::CaeStepsLeave("a menu entry chosen");  // (CREATE AN ENTRANCE: cae_steps.h)
     svr2011::TouchGameInMatch(false);  // (the touch controller's MENU layout)
     svr2011::SetFrameRateInMatch(false);  // (menus at 60 fps)
     svr2011::native::SetMatchScene(false);  // (wide screens: menus at 16:9)
@@ -560,6 +612,10 @@ REX_HOOK_RAW(sub_82447210) {
     }
     if (group == kOptionsGroup && cursor == kReportRow) {
       svr2011::OpenReportPage(false);
+      return;
+    }
+    if (group == svr2011::kCreateModesGroup && cursor == svr2011::kStockLooksRow) {  // (stock_looks_page.h)
+      svr2011::OpenStockLooksPage(base);
       return;
     }
     if (group == kMyWweGroup && cursor == kAchievementsRow) {
