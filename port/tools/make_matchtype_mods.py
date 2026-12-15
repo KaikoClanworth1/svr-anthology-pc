@@ -38,6 +38,8 @@ MATCH_TYPES = [
     ("cage_weapons", "Steel Cage: Weapons Inside", "STEEL CAGE: chairs and other weapons lying in the ring."),
     ("inferno_weapons", "Inferno: Weapons Inside", "INFERNO MATCH: chairs and other weapons lying in the ring."),
     ("online_first_blood", "Online First Blood", "ONLINE Player Match: FIRST BLOOD under EXTREME RULES MATCHES (one on one, 3-man)."),
+    ("special_referee", "Special Referee",
+     "PLAY -> SPECIAL REFEREE: a match with a superstar of your choice as the referee - the CPU, or you (YOU REFEREE)."),
 ]
 
 

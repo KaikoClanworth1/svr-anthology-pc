@@ -392,8 +392,61 @@ REX_HOOK_RAW(sub_828BD530) {
   __imp__sub_828BD530(ctx, base);
 }
 
+// A superstar is removed (sub_8257B268(id): a Created Superstar whose save is gone or changed, sub_82722FD0): the game
+// goes over Universe's singles titles and writes to each holder's record without looking whether there is one. A title
+// nobody holds (512), or held by a mod superstar's id that isn't installed, has none: it read address 0x11 and the game
+// closed (report b38631). Such a title is passed over: the caller gets an empty record whose +17 is 0, its own "nothing
+// to do". The title isn't changed, and nothing further down the function reads these titles' holders.
+constexpr uint32_t kRemoveHolderLr = 0x8257B3A8, kRemoveRecordLr = 0x8257B3AC;  // (back from its two calls)
+int g_remove_title = -1;  // (the title it asks about; the game's thread only)
+
+REX_EXTERN(__imp__sub_828B6948);
+REX_HOOK_RAW(sub_828B6948) {
+  const uint32_t id = ctx.r3.u32;
+  const bool removing = uint32_t(ctx.lr) == kRemoveRecordLr;
+  __imp__sub_828B6948(ctx, base);
+  if (!removing || ctx.r3.u32) return;
+  REXLOG_WARN("[svr2011] titles: a superstar is removed - title {}'s holder {} has no record{}, passed over", g_remove_title, id,
+              id == kNoHolder ? " (nobody holds it)" : "");
+  // (under the stack: the caller reads +17 at once and calls nothing before that)
+  ctx.r3.u64 = ctx.r1.u32 - 64;
+  std::memset(base + ctx.r3.u32, 0, 32);
+}
+
+// The same function's tag team part: it looks for a team for the tag titles, counts a team's members wherever they are in
+// its five places, then reads the records of places 0 and 1 (brand: sub_828B8038(id, 1)). A mod superstar no longer
+// installed leaves nobody (512) in its place (per-mod saves' stand-in, superstar_mods.cpp RefStub), so a team of three or
+// more can have a gap there. Such a person gets 7, the answer sub_828B8038 itself has for "none": the team isn't taken.
+// The same for a story's caption box (sub_82697D20): a speaker whose superstar isn't here any more.
+REX_EXTERN(__imp__sub_828B8038);
+REX_HOOK_RAW(sub_828B8038) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (lr == 0x82698570) {
+    auto look = ctx;
+    __imp__sub_828B6948(look, base);
+    if (!look.r3.u32) {
+      ctx.r3.u64 = 7;
+      return;
+    }
+  }
+  if (lr == 0x8257B448 || lr == 0x8257B458 || lr == 0x8257B51C || lr == 0x8257B52C) {
+    auto look = ctx;
+    __imp__sub_828B6948(look, base);
+    if (!look.r3.u32) {
+      static uint32_t told = 0;  // (up to 70 teams, twice)
+      if (told++ < 20)
+        REXLOG_WARN("[svr2011] titles: a superstar is removed - a tag team's member {} has no record, the team passed over",
+                    ctx.r3.u32);
+      ctx.r3.u64 = 7;
+      return;
+    }
+  }
+  __imp__sub_828B8038(ctx, base);
+}
+
 // A holder: (title, slot 0/1, check in play).
 REX_HOOK_RAW(sub_828BD548) {
+  if (uint32_t(ctx.lr) == kRemoveHolderLr) g_remove_title = ctx.r3.s32;
   if (const NewTitle* t = Row(ctx.r3.s32)) {
     ctx.r3.u64 = t->holder[ctx.r4.u32 & 1];
     return;
@@ -410,6 +463,96 @@ REX_HOOK_RAW(sub_828BD5B8) {
     return;
   }
   __imp__sub_828BD5B8(ctx, base);
+}
+
+// One superstar twice on a side (same_superstar_twice, roster.cpp) wins a tag team title in Universe: he'd be saved as
+// both champions, and the show's own cards would book him beside himself from then on - the title stays where it is.
+// sub_825B7EB0(card), a simulated match: a card's winners (result 1 or 3) take its title, -> 1 it changed hands.
+REX_EXTERN(__imp__sub_825B7EB0);
+REX_HOOK_RAW(sub_825B7EB0) {
+  if (const uint32_t card = ctx.r3.u32; card && (base[card + 4] & 1)) {
+    const uint32_t title = base[card + 1];
+    const NewTitle* own = Row(title);
+    const uint32_t people = std::min<uint32_t>(base[card + 2], 6);
+    auto id = [&](uint32_t s) { return uint32_t(base[card + 16 + s * 12]) << 8 | base[card + 17 + s * 12]; };
+    auto won = [&](uint32_t s) { return base[card + 21 + s * 12] == 1 || base[card + 21 + s * 12] == 3; };
+    if (title == 2 || title == 3 || title == 12 || (own && own->tag))
+      for (uint32_t i = 0; i < people; ++i)
+        for (uint32_t j = i + 1; j < people; ++j)
+          if (id(i) == id(j) && id(i) != kNoHolder && won(i) && won(j)) {
+            REXLOG_INFO("[svr2011] same superstar twice: {} won tag title {} beside himself - its champions stay", id(i), title);
+            ctx.r3.u64 = 0;
+            return;
+          }
+  }
+  __imp__sub_825B7EB0(ctx, base);
+}
+
+// The same after a match that was played: the game's own route for a title (sub_8243D680, title_exhibition.cpp) and the
+// one for a title Universe hasn't got, staked in a Universe match (sub_825B1488). Both write the holders themselves.
+namespace {
+uint32_t HolderRaw(PPCContext& ctx, uint8_t* base, uint32_t title, uint32_t slot) {
+  const auto saved = ctx;
+  ctx.r3.u64 = title, ctx.r4.u64 = slot, ctx.r5.u64 = 0;
+  sub_828BD548(ctx, base);
+  const uint32_t id = ctx.r3.u32;
+  ctx = saved;
+  return id;
+}
+}  // namespace
+
+svr2011::TagChampions svr2011::TagChampionsBefore(PPCContext& ctx, uint8_t* base) {
+  TagChampions out;
+  auto add = [&](uint32_t t) { out.held.push_back({t, HolderRaw(ctx, base, t, 0), HolderRaw(ctx, base, t, 1)}); };
+  for (const uint32_t t : {2u, 3u, 12u}) add(t);
+  for (size_t k = 0; k < g_new.size(); ++k)
+    if (g_new[k].tag) add(uint32_t(kFirstNew + k));
+  return out;
+}
+
+void svr2011::TagChampionsAfter(const TagChampions& before, PPCContext& ctx, uint8_t* base) {
+  for (const auto& h : before.held) {
+    const uint32_t a = HolderRaw(ctx, base, h.title, 0), b = HolderRaw(ctx, base, h.title, 1);
+    if (a != b || a == kNoHolder || (h.a == a && h.b == b)) continue;
+    const auto saved = ctx;
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+      ctx.r3.u64 = h.title, ctx.r4.u64 = slot ? h.b : h.a, ctx.r5.u64 = slot;
+      sub_828BD5B8(ctx, base);
+    }
+    ctx = saved;
+    REXLOG_INFO("[svr2011] same superstar twice: {} won tag title {} beside himself - its champions stay ({}, {})", a, h.title,
+                h.a, h.b);
+  }
+}
+
+REX_EXTERN(__imp__sub_825B1488);
+REX_HOOK_RAW(sub_825B1488) {
+  const auto champions = svr2011::TagChampionsBefore(ctx, base);
+  __imp__sub_825B1488(ctx, base);
+  svr2011::TagChampionsAfter(champions, ctx, base);
+}
+
+// The same for the tag title's two number one contenders: sub_825AD368(this, title, id, slot) stores one (the list at
+// P + 20776). Both the same: none, as each month starts - the game picks them itself then.
+REX_EXTERN(__imp__sub_825AD368);
+REX_HOOK_RAW(sub_825AD368) {
+  const auto in = ctx;
+  __imp__sub_825AD368(ctx, base);
+  if (in.r6.u32 != 1 || in.r5.u32 == kNoHolder) return;
+  const uint8_t* at = base + in.r3.u32 + 4;  // (P)
+  const uint32_t list = (uint32_t(at[0]) << 24 | uint32_t(at[1]) << 16 | uint32_t(at[2]) << 8 | at[3]) + 20776;
+  const auto saved = ctx;
+  auto row = [&](uint32_t slot) {
+    ctx = saved;
+    ctx.r3.u64 = list, ctx.r4 = in.r4, ctx.r5.u64 = slot;
+    sub_825B6BE0(ctx, base);
+    return ctx.r3.u32;
+  };
+  const uint32_t a = row(0), b = row(1);
+  ctx = saved;
+  if (!a || !b || a == b || std::memcmp(base + a, base + b, 2) != 0) return;
+  base[a] = base[b] = uint8_t(kNoHolder >> 8), base[a + 1] = base[b + 1] = uint8_t(kNoHolder);
+  REXLOG_INFO("[svr2011] same superstar twice: {} would be both contenders for title {} - none set", in.r5.u32, in.r4.u32);
 }
 
 // A title's holders back to its defaults.

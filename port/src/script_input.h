@@ -15,6 +15,8 @@
 //   set <cvar> <value>          sets a setting at once (not queued; tests of live changes)
 //   connect                     an idle "Test Pad" connects now (not queued; late-controller tests;
 //                               SVR2011_TEST_SCRIPT_AS_KEYBOARD=1 lists the script as the keyboard)
+//   pad <n> <buttons>           the n-th connected Test Pad presses them (connect n times first, 3 at most);
+//   unplug <n>                  ... is unplugged (both queued)
 //   touch <x> <y> <ms>          a finger on the on-screen controller at x, y
 //                               (fractions of the window) for ms
 //   click <x> <y> [ms]          the mouse's left button at x, y (fractions of the window): the menus by mouse
@@ -85,6 +87,10 @@ void InstallScriptLogSink();
 
 // Test aids: the scripted pad's left stick held at x, y whatever the script says (on false: the script's again).
 void ScriptStickOverride(bool on, int16_t x, int16_t y);
+// Test aid: the step "shot [name]" - a screenshot of the next frame where the dbg build's suite takes them
+// (debug_suite.cpp sets the handler; other builds: the step does nothing). For screens before any match (lobbies),
+// which dbg_shot's match-clock cues never reach.
+void SetScriptShotHandler(void (*handler)(const char* name));
 
 class ScriptInputDriver final : public rex::input::InputDriver {
  public:
@@ -109,6 +115,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
     int ms = 0;
     std::string text;  // typed when the step starts
     bool paste = false, copy = false;
+    uint32_t pad = 0, unplug = 0;  // ("pad <n> <buttons>": pressed on the n-th Test Pad instead; "unplug <n>")
+    std::string shot;  // ("shot [name]": SetScriptShotHandler)
     int sd = 0;  // ("sdcopy" 1 / "sdpaste" 2: story_designer.h)  // ("paste <text>" / "copy": keyboard_typing.h test aids)
     uint16_t key = 0;  // PC keyboard key pressed when the step starts
     std::string hotkey;  // a key bind's key (hotkey: rex::ui::ProcessKeyEvent)

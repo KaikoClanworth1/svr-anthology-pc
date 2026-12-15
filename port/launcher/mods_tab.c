@@ -35,6 +35,7 @@
 #include "move_warning.h"
 #include "movie_maker.h"
 #include "music_level.h"
+#include "preinstall.h"
 #include "unzip.h"
 
 enum { MODS_MAX = 512 };
@@ -52,15 +53,16 @@ typedef struct {
 static Mod s_mods[MODS_MAX];
 static int s_nmods;
 static int s_base;                 /* first control id */
-static HWND s_list, s_status, s_wnd, s_update;
+static HWND s_list, s_status, s_wnd, s_update, s_slots;
 static int s_n_updates;            /* (rows with an update on Discovery: the Update button shows) */
 static int s_installed_dirty = 1;
 static WCHAR s_installed[MAX_PATH];  /* (defined with install_file below) */  /* (mods_find_installed's list made again) */
 static WCHAR s_game[MAX_PATH];
 static int s_filling;              /* (checkbox notifications while filling the list) */
+static void pre_view(void);        /* (Preinstall's bar: shown only while it runs) */
 
 enum { M_LIST, M_ADD, M_REMOVE, M_FOLDER, M_MAKER, M_STATUS, M_BACKGROUND, M_ON, M_OFF, M_SHRINK, M_LEVEL, M_UPDATE,
-       M_ENTRANCES };
+       M_ENTRANCES, M_SLOTS, M_PREINSTALL, M_PREBAR };
 
 static void status(const WCHAR *t)
 {
@@ -149,6 +151,16 @@ static void superstar_limit(void)
     room = s_star_ids - holders;
     for (i = 0; i < nwait; i++)
         if (i >= room) waiting[i]->left_out = 1, s_stars_out++;
+    /* (always on the page, not only when some are left out - suggestion 4a1569) */
+    if (s_slots) {
+        WCHAR t[128];
+        if (s_stars_out)
+            swprintf_s(t, 128, L"%d of %d superstar mod slots used - %d more on, NOT IN GAME", s_stars_on - s_stars_out,
+                       s_star_ids, s_stars_out);
+        else
+            swprintf_s(t, 128, L"%d of %d superstar mod slots used", s_stars_on, s_star_ids);
+        SetWindowTextW(s_slots, t);
+    }
 }
 
 static void trim(WCHAR *s)
@@ -214,7 +226,7 @@ static int maker_present(void);
 static void scan(void)
 {
     static const WCHAR *const types[] = { L"Arenas", L"Superstars", L"Signs", L"Media", L"Backstage", L"Moves", L"MatchTypes",
-                                         L"Backgrounds", L"Attires", L"Titles", L"CawParts", L"Staff", L"Shows" };
+                                         L"Backgrounds", L"Attires", L"Titles", L"CawParts", L"Staff", L"Shows", L"Cutscenes" };
     int t;
     s_nmods = 0;
     s_installed_dirty = 1;
@@ -313,7 +325,7 @@ static void fill(void)
     }
     s_filling = 0;
     {
-        WCHAR t[160];
+        WCHAR t[260];
         if (!s_game[0]) status(L"Install the game first (Install tab).");
         else if (!s_nmods) status(maker_present() ? L"No mods yet. + adds a .svrmod file; Open Mod Maker makes one."
                                                   : L"No mods yet. + adds a .svrmod file.");
@@ -327,8 +339,9 @@ static void fill(void)
                        s_n_updates == 1 ? L"it" : L"one");
             status(t);
         } else {
-            swprintf_s(t, 160, L"%d mod%s. They load the next time the game starts; your Game Files are never "
-                               L"changed.", s_nmods, s_nmods == 1 ? L"" : L"s");
+            /* (what Preinstall is for, beside its button) */
+            swprintf_s(t, 260, L"%d mod%s. They load the next time the game starts; your Game Files are never "
+                               L"changed. Preinstall gets them ready now, so the next start is faster.", s_nmods, s_nmods == 1 ? L"" : L"s");
             status(t);
         }
     }
@@ -341,6 +354,7 @@ void mods_show(const WCHAR *game_dir)
     scan();
     fill();
     discover_check_installed(s_game);   /* (which came from Discovery, and which have a newer version there) */
+    pre_view();
 }
 
 void mods_set_status(const WCHAR *t) { status(t); }
@@ -392,7 +406,7 @@ int mods_find_installed(const WCHAR *game_dir, const WCHAR *name, const WCHAR *a
                         WCHAR *version, size_t version_n)
 {
     static const WCHAR *const types[] = { L"Arenas", L"Superstars", L"Signs", L"Media", L"Backstage", L"Moves", L"MatchTypes",
-                                         L"Backgrounds", L"Attires", L"Titles", L"CawParts", L"Staff", L"Shows" };
+                                         L"Backgrounds", L"Attires", L"Titles", L"CawParts", L"Staff", L"Shows", L"Cutscenes" };
     int k, found = 0;
     if (!game_dir || !game_dir[0] || !name || !name[0]) return 0;
     if (s_installed_dirty || _wcsicmp(s_known_game, game_dir) || !s_known) {
@@ -1006,6 +1020,7 @@ static const WCHAR *kind_folder(const WCHAR *type)
         {L"superstar", L"Superstars"}, {L"arena", L"Arenas"}, {L"backstage", L"Backstage"}, {L"signs", L"Signs"},
         {L"media", L"Media"}, {L"matchtype", L"MatchTypes"}, {L"background", L"Backgrounds"}, {L"attire", L"Attires"},
         {L"moves", L"Moves"}, {L"title", L"Titles"}, {L"cawpart", L"CawParts"}, {L"staff", L"Staff"}, {L"show", L"Shows"},
+        {L"cutscene", L"Cutscenes"},
     };
     int i;
     for (i = 0; i < (int)(sizeof k / sizeof *k); ++i)
@@ -1837,6 +1852,153 @@ static void shrink_start(const WCHAR *dir)
     CloseHandle(CreateThread(NULL, 0, shrink_thread, NULL, 0, NULL));
 }
 
+/* ── Preinstall (user, 15 Dec 2026: "install all selected mods without launching the game"): every mod that is on
+ * prepared now by the game's install-only run (preinstall.h, src/preinstall.h) - the step and its item in the
+ * status lines, the items done in the bar under them, the button is Cancel meanwhile. Not while a game runs (it
+ * holds the files); Play waits for it (mods_preinstall_busy). ── */
+static volatile LONG s_pre_busy, s_pre_cancel;
+static HWND s_pre_button, s_pre_bar;
+static int (*s_running)(void);
+
+void mods_set_running(int (*running)(void)) { s_running = running; }
+int mods_preinstall_busy(void) { return s_pre_busy != 0; }
+
+static void pre_show(void *ctx, const WCHAR *step, const WCHAR *item, int done, int total)
+{
+    WCHAR t[600];
+    (void)ctx;
+    {   /* (test aid SVR2011_TEST_PREINSTALL_CANCEL_AT=<text>: Cancel when a step with that text is at its 3rd item) */
+        static WCHAR at[80];
+        static int read;
+        if (!read) { read = 1; GetEnvironmentVariableW(L"SVR2011_TEST_PREINSTALL_CANCEL_AT", at, 80); }
+        if (at[0] && done >= 3 && wcsstr(step, at)) InterlockedExchange(&s_pre_cancel, 1);
+    }
+    if (total > 0 && item[0]) swprintf_s(t, 600, L"Preinstall: %s\n%d of %d: %s", step, done, total, item);
+    else if (total > 0) swprintf_s(t, 600, L"Preinstall: %s\n%d of %d", step, done, total);
+    else if (item[0]) swprintf_s(t, 600, L"Preinstall: %s\n%s", step, item);
+    else swprintf_s(t, 600, L"Preinstall: %s", step);
+    status(t);
+    if (s_pre_bar) {   /* (the items done of the step's; a step without a count: an empty bar, no made-up number) */
+        SendMessageW(s_pre_bar, PBM_SETRANGE32, 0, total > 0 ? total : 1);
+        SendMessageW(s_pre_bar, PBM_SETPOS, total > 0 && done > 0 ? done - 1 : 0, 0);
+    }
+}
+
+/* The page shown (show_tab shows every control of the tab): the bar only while Preinstall runs.
+   Test aid for the page's picture: SVR2011_TEST_PREINSTALL_VIEW=<done>,<total>,<step>,<item> - as if it ran. */
+static void pre_view(void)
+{
+    WCHAR v[300], *f[4];
+    if (!s_pre_bar) return;
+    ShowWindow(s_pre_bar, s_pre_busy ? SW_SHOW : SW_HIDE);
+    if (GetEnvironmentVariableW(L"SVR2011_TEST_PREINSTALL_VIEW", v, 300) && v[0]) {
+        int k = 0;
+        WCHAR *q = v;
+        for (; k < 4 && q; k++) {
+            f[k] = q;
+            q = k < 3 ? wcschr(q, L',') : NULL;
+            if (q) *q++ = 0;
+        }
+        if (k == 4) {
+            ShowWindow(s_pre_bar, SW_SHOW);
+            SetWindowTextW(s_pre_button, L"Cancel");
+            pre_show(NULL, f[2], f[3], _wtoi(f[0]), _wtoi(f[1]));
+        }
+    }
+}
+
+static int pre_run(void)
+{
+    static WCHAR report[4096], t[4600];
+    int failed = 0;
+    const int r = preinstall_run(s_game, &s_pre_cancel, pre_show, NULL, report, 4096, &failed);
+    if (r == PREINSTALL_DONE && !failed)
+        wcscpy_s(t, 4600, L"Preinstall finished: the mods that are on are ready. The next start skips this work.");
+    else if (r == PREINSTALL_DONE)
+        swprintf_s(t, 4600, L"Preinstall finished, but %d could not be prepared:\n%s", failed, report);
+    else if (r == PREINSTALL_CANCELLED)
+        wcscpy_s(t, 4600, L"Preinstall cancelled. What was ready is kept; the rest is done at the next start, or by "
+                          L"Preinstall again.");
+    else
+        swprintf_s(t, 4600, L"Preinstall did not finish. %s", report);
+    status(t);
+    return r;
+}
+
+static DWORD WINAPI pre_thread(LPVOID arg)
+{
+    (void)arg;
+    pre_run();
+    if (s_pre_bar) ShowWindow(s_pre_bar, SW_HIDE);
+    if (s_pre_button) {
+        SetWindowTextW(s_pre_button, L"Preinstall");
+        EnableWindow(s_pre_button, TRUE);
+    }
+    InterlockedExchange(&s_pre_busy, 0);
+    return 0;
+}
+
+static void pre_start(void)
+{
+    if (s_pre_busy) {   /* (the button is Cancel while it runs) */
+        InterlockedExchange(&s_pre_cancel, 1);
+        if (s_pre_button) EnableWindow(s_pre_button, FALSE);
+        status(L"Preinstall: stopping\x2026");
+        return;
+    }
+    if (s_running && s_running()) {
+        status(L"The game is running: close it first, then Preinstall.");
+        return;
+    }
+    if (InterlockedCompareExchange(&s_pre_busy, 1, 0)) return;
+    InterlockedExchange(&s_pre_cancel, 0);
+    status(L"Preinstall: starting\x2026");
+    if (s_pre_bar) {
+        SendMessageW(s_pre_bar, PBM_SETPOS, 0, 0);
+        ShowWindow(s_pre_bar, SW_SHOW);
+    }
+    if (s_pre_button) SetWindowTextW(s_pre_button, L"Cancel");
+    CloseHandle(CreateThread(NULL, 0, pre_thread, NULL, 0, NULL));
+}
+
+/* The launcher is closing while Preinstall runs: cancelled as by the button (the run would go on hidden, and a game
+   started by hand then would prepare the same files beside it), and waited for up to `ms` - messages read
+   meanwhile: the worker's last status line is a message to this thread. */
+void mods_preinstall_stop(DWORD ms)
+{
+    const DWORD t0 = GetTickCount();
+    if (!s_pre_busy) return;
+    InterlockedExchange(&s_pre_cancel, 1);
+    while (s_pre_busy && GetTickCount() - t0 < ms) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(20);
+    }
+}
+
+/* Tests: --preinstall <game folder> - the button without its window: the steps printed, 0 = finished. */
+/* (test aid SVR2011_TEST_PREINSTALL_CANCEL_MS=<ms>: Cancel that long after the start, as a click on the button) */
+static DWORD WINAPI pre_cancel_thread(LPVOID arg)
+{
+    Sleep((DWORD)(ULONG_PTR)arg);
+    InterlockedExchange(&s_pre_cancel, 1);
+    return 0;
+}
+
+int mods_preinstall(const WCHAR *game_dir)
+{
+    WCHAR ms[16];
+    wcsncpy_s(s_game, MAX_PATH, game_dir ? game_dir : L"", _TRUNCATE);
+    if (!s_game[0]) return PREINSTALL_NOSTART;
+    InterlockedExchange(&s_pre_cancel, 0);
+    if (GetEnvironmentVariableW(L"SVR2011_TEST_PREINSTALL_CANCEL_MS", ms, 16) && _wtoi(ms) > 0)
+        CloseHandle(CreateThread(NULL, 0, pre_cancel_thread, (LPVOID)(ULONG_PTR)_wtoi(ms), 0, NULL));
+    return pre_run();
+}
+
 int mods_shrink(const WCHAR *game_dir)
 {
     wcsncpy_s(s_game, MAX_PATH, game_dir ? game_dir : L"", _TRUNCATE);
@@ -1951,7 +2113,7 @@ int mods_entrance_check(const WCHAR *game_dir, int once, WCHAR *report, size_t r
     if (!game_dir || !game_dir[0]) return 0;
     swprintf_s(mark, MAX_PATH, L"%s\\Mods\\.entrance_check", game_dir);
     if (once && GetFileAttributesW(mark) != INVALID_FILE_ATTRIBUTES) return -1;
-    n = entrance_clash_recheck(game_dir, report, report_n);
+    n = entrance_clash_recheck(game_dir, !once, report, report_n);
     if (n > 0 && report && report[0]) install_log(game_dir, report);
     if (!_wfopen_s(&f, mark, L"wb") && f) {   /* (the check made: a start doesn't repeat it) */
         fprintf(f, "1\r\n");
@@ -1964,8 +2126,15 @@ int mods_entrance_check(const WCHAR *game_dir, int once, WCHAR *report, size_t r
 static void entrance_check(void)
 {
     static WCHAR rep[8192];
-    HCURSOR old = SetCursor(LoadCursor(NULL, IDC_WAIT));
-    const int n = mods_entrance_check(s_game, 0, rep, 8192);
+    HCURSOR old;
+    int n;
+    if (MessageBoxW(s_wnd, L"This looks for installed mods that use one entrance number for different entrances, and moves the "
+                           L"later-installed one to a free number.\n\nA mod that is moved no longer matches other players' files "
+                           L"online, and this can't be undone. An entrance you picked for someone else in CREATE AN ENTRANCE may "
+                           L"need picking again.\n\nCheck now?", L"Check entrance numbers", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+        return;
+    old = SetCursor(LoadCursor(NULL, IDC_WAIT));
+    n = mods_entrance_check(s_game, 0, rep, 8192);
     SetCursor(old);
     if (n <= 0) {
         status(L"Entrance numbers checked: no two mods use one number for different entrances.");
@@ -2115,9 +2284,20 @@ static int install_file(const WCHAR *zip)
         const int caw_part = !_wcsicmp(m.type, L"cawpart");  /* Create A Superstar parts (Mods/CawParts) */
         const int staff = !_wcsicmp(m.type, L"staff");  /* an arena's referee / ring announcer (Mods/Staff) */
         const int show = !_wcsicmp(m.type, L"show");  /* a Universe show (Mods/Shows: manifest + its pictures) */
+        const int cutscene = !_wcsicmp(m.type, L"cutscene");  /* Story Designer scenes (Mods/Cutscenes: scenes.txt + scenes) */
         WCHAR need1[MAX_PATH], need2[MAX_PATH];
         if (signs || media || match_type || title || caw_part || staff || show) {
             wcsncpy_s(kind, 32, signs ? L"Signs" : media ? L"Media" : title ? L"Titles" : caw_part ? L"CawParts" : staff ? L"Staff" : show ? L"Shows" : L"MatchTypes", _TRUNCATE);
+            goto place;
+        }
+        if (cutscene) {
+            swprintf_s(need1, MAX_PATH, L"%s\\scenes.txt", tmp);
+            if (!exists(need1)) {
+                status(L"That cutscene mod is incomplete (it needs scenes.txt).");
+                remove_tree(tmp, 0);
+                return 0;
+            }
+            wcsncpy_s(kind, 32, L"Cutscenes", _TRUNCATE);
             goto place;
         }
         if (background) {  /* main menu pictures: picture.dds or a pack's *.dds (1024 x 512 DXT5) */
@@ -2260,6 +2440,8 @@ place:
                                                     L"picture the next time it starts."
                        : !wcscmp(kind, L"Shows") ? L"Installed \"%s\". WWE Universe can put it on a day of the week "
                                                    L"from the next game start."
+                       : !wcscmp(kind, L"Cutscenes") ? L"Installed \"%s\". From the next game start its scenes are in Story "
+                                                       L"Designer's own sections, with their game in front: [WWE13], [2K14], [2K15]."
                        : !wcscmp(kind, L"Staff") ? L"Installed \"%s\". Pick it as an arena's referee or ring announcer "
                                                    L"on the Mod Maker's Arena page."
                        : !wcscmp(kind, L"CawParts") ? L"Installed \"%s\". The part is in Create A Superstar's lists the "
@@ -2480,11 +2662,18 @@ void mods_build(HWND wnd, mods_add_fn add, int tab, int id_base, HFONT title_fon
         add(tab, L"Button", L"Level music", BS_PUSHBUTTON | WS_TABSTOP, 470, 386, 118, 32, id_base + M_LEVEL);
     }
     s_status = add(tab, L"Static", L"", SS_LEFT, 28, 428, 440, 60, id_base + M_STATUS);
+    /* (Preinstall: the mods that are on prepared now - pre_start; its bar under the status' two lines) */
+    s_pre_button = add(tab, L"Button", L"Preinstall", BS_PUSHBUTTON | WS_TABSTOP, 476, 462, 112, 30, id_base + M_PREINSTALL);
+    s_pre_bar = add(tab, PROGRESS_CLASSW, L"", PBS_SMOOTH, 28, 474, 440, 12, id_base + M_PREBAR);
+    ShowWindow(s_pre_bar, SW_HIDE);
     /* (a mod from Discovery with a newer version there: the selected one updated - shown only while one has) */
     s_update = add(tab, L"Button", L"\x2191 Update", BS_PUSHBUTTON | WS_TABSTOP, 476, 428, 112, 30, id_base + M_UPDATE);
     ShowWindow(s_update, SW_HIDE);
     /* (two mods with one entrance number for different entrances: the later one moved - entrance_check) */
     add(tab, L"Button", L"Check entrance numbers", BS_PUSHBUTTON | WS_TABSTOP, 28, 496, 170, 30, id_base + M_ENTRANCES);
+    /* (superstar mods that are on against the game's ids - superstar_limit keeps it current) */
+    s_slots = add(tab, L"Static", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 210, 496, 378, 30, id_base + M_SLOTS);
+    superstar_limit();
 }
 
 int mods_command(int id, int code)
@@ -2497,6 +2686,7 @@ int mods_command(int id, int code)
     if (id == s_base + M_MAKER) { open_maker(); return 1; }
     if (id == s_base + M_BACKGROUND) { add_background(); return 1; }
     if (id == s_base + M_SHRINK) { shrink_start(L""); return 1; }
+    if (id == s_base + M_PREINSTALL) { pre_start(); return 1; }
     if (id == s_base + M_LEVEL) { level_start(); return 1; }
     if (id == s_base + M_ENTRANCES) { entrance_check(); return 1; }
     if (id == s_base + M_UPDATE) {   /* (the selected row's mod, from Discovery: the download and install as its page's) */

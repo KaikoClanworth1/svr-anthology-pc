@@ -49,6 +49,7 @@
 // files; changed ones are re-compressed (real BPE).
 #include "anthology.h"
 #include "move_packs.h"
+#include "cutscene_mods.h"
 #include "no_mods.h"
 #include "superstar_mods.h"
 #include "startup_pump.h"
@@ -93,7 +94,7 @@ namespace {
 namespace fs = std::filesystem;
 using svrfmt::Bytes;
 
-constexpr const char* kFormat = "movepacks 15";  // (15: a keyframe motion's empty records dropped, DropEmptyRecords; 14: record names cut on a UTF-8 character, bad bytes as '?' - a broken name froze the text draw; 13: pack motions going on to a motion nobody has get the game's own follow-up - every install merged again once; 12: new pacentry names keep the others' places, propfallback; 11: BATS / BATH INIT get the records themselves, not WAZA's tables - a DLC's differ; 2: banks whose sentinel points past the data; 3: WAZE category counts; 4: YMBs banks, record names; 6: WAZA records in id order; 7: of two packs' copies of a motion the first read is used; 8: pacentry lines; 9: YMBs motions appended after the stock ones; 10: pacentry into EPAC pacs (prtcls.pac pyro))
+constexpr const char* kFormat = "movepacks 16";  // (16: per-wrestler banks kept within the 20 MB file cache, moves left out - reports 74b75f, 07ff7b; 15: a keyframe motion's empty records dropped, DropEmptyRecords; 14: record names cut on a UTF-8 character, bad bytes as '?' - a broken name froze the text draw; 13: pack motions going on to a motion nobody has get the game's own follow-up - every install merged again once; 12: new pacentry names keep the others' places, propfallback; 11: BATS / BATH INIT get the records themselves, not WAZA's tables - a DLC's differ; 2: banks whose sentinel points past the data; 3: WAZE category counts; 4: YMBs banks, record names; 6: WAZA records in id order; 7: of two packs' copies of a motion the first read is used; 8: pacentry lines; 9: YMBs motions appended after the stock ones; 10: pacentry into EPAC pacs (prtcls.pac pyro))
 std::string g_folder;  // PacListFolder
 constexpr const char* kPropPac = "evt\\evtobj.pac";  // (entrance props: SOBJ <id>)
 
@@ -1157,20 +1158,87 @@ bool BuildMotionFile(const fs::path& src, const fs::path& dst, const std::string
   std::map<std::string, Bytes> changed;
   size_t total = 0;
   for (const auto& [type_name, banks] : entries) {
-    Bytes blob;
-    if (!ReadEntry(src, type_name, blob)) {
+    Bytes stock;
+    if (!ReadEntry(src, type_name, stock)) {
       if (!dlc) REXLOG_WARN("[svr2011] move packs: {} has no {}", pac, type_name);
       continue;
     }
-    for (const auto& [path, motions] : banks) {
-      svr2011::KeepWindowAlive();  // (a big pac or bank takes seconds: the window keeps answering)
-      size_t added = 0;
-      if (!EditTree(blob, path, 0, [&](Bytes& raw) { return BankInsert(raw, motions, added); })) {
-        REXLOG_WARN("[svr2011] move packs: {} {}: bank not changed", pac, type_name);
-        continue;
+    // A per-wrestler bank (MOT/RR00-03, RB00: read into the 20 MB file cache for every wrestler) is kept within the
+    // cache: past it every wrestler's copy took the fallback memory and a Royal Rumble or the RTWM druid battle royal
+    // ran out (reports 74b75f, 07ff7b). Moves are left out whole, the last-read pack's new ones first (an id the
+    // stock bank has is never one: a pack can't add to it there), until the bank fits; they join g_left_out like a
+    // motion past a bank's last id (g_motionless: a mod's slot keeps its base's move). Test aid
+    // SVR2011_TEST_BANK_CAP_MB=<n>: the cap in MB instead (the cut seen with a small pack set).
+    static const uint64_t cap = [] {
+      const char* v = std::getenv("SVR2011_TEST_BANK_CAP_MB");
+      return v && std::atoi(v) > 0 ? uint64_t(std::atoi(v)) << 20 : svrfmt::kFileCacheBytes;
+    }();
+    const bool capped = svrfmt::PerWrestlerBank(type_name);
+    std::set<uint16_t> drop;
+    Bytes blob;
+    size_t type_added = 0;
+    for (int pass = 0;; ++pass) {
+      blob = stock, type_added = 0;
+      for (const auto& [path, motions] : banks) {
+        svr2011::KeepWindowAlive();  // (a big pac or bank takes seconds: the window keeps answering)
+        std::vector<Motion> kept;
+        if (!drop.empty())
+          for (const Motion& m : motions)
+            if (!drop.count(m.id)) kept.push_back(m);
+        const std::vector<Motion>& use = drop.empty() ? motions : kept;
+        size_t added = 0;
+        if (!EditTree(blob, path, 0, [&](Bytes& raw) { return BankInsert(raw, use, added); })) {
+          REXLOG_WARN("[svr2011] move packs: {} {}: bank not changed", pac, type_name);
+          continue;
+        }
+        type_added += added;
       }
-      total += added;
+      if (!capped || blob.size() <= cap || pass >= 8) break;
+      // (more to leave out: the excess and a margin, priced at each motion's data and its directory entry)
+      std::vector<bool> in_stock(65536);
+      CollectMotionIds(stock, in_stock);
+      std::map<uint16_t, std::pair<size_t, uint64_t>> cost;  // id -> (first read at, bytes)
+      size_t order = 0;
+      for (const auto& [path, motions] : banks)
+        for (const Motion& m : motions) {
+          if (in_stock[m.id] || drop.count(m.id)) continue;
+          auto [it, fresh] = cost.emplace(m.id, std::make_pair(order++, uint64_t(0)));
+          it->second.second += m.data.size() + svrfmt::kBankEntryBytes;
+        }
+      std::vector<std::pair<size_t, uint16_t>> late;
+      for (const auto& [id, c] : cost) late.emplace_back(c.first, id);
+      std::sort(late.rbegin(), late.rend());
+      const uint64_t excess = blob.size() - cap, need = excess + excess / 8 + 0x10000;
+      uint64_t freed = 0;
+      for (const auto& [at, id] : late) {
+        if (freed >= need) break;
+        drop.insert(id), freed += cost[id].second;
+      }
+      if (!freed) break;  // (nothing left to leave out)
     }
+    if (!drop.empty()) {
+      std::map<std::string, std::vector<uint16_t>> by_pack;
+      for (const auto& [path, motions] : banks)
+        for (const Motion& m : motions)
+          if (drop.count(m.id)) {
+            auto& v = by_pack[m.pack];
+            if (v.empty() || v.back() != m.id) v.push_back(m.id);
+          }
+      {
+        std::lock_guard lock(g_motionless_mutex);
+        g_left_out.insert(drop.begin(), drop.end());
+      }
+      for (auto& [pack, ids] : by_pack) {
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        std::string list;
+        for (uint16_t id : ids) list += (list.empty() ? "" : " ") + std::to_string(id);
+        REXLOG_WARN("[svr2011] move packs: {} {} kept within the {} MB file cache - {}'s moves left out: {}", pac,
+                    type_name, cap >> 20, pack, list);
+        svr2011::StartupFailed(pack, "some of its moves are left out - the game's motion file is full (" + pac + ")");
+      }
+    }
+    total += type_added;
     changed[type_name] = std::move(blob);
   }
   if (changed_entries) *changed_entries = changed.size();
@@ -1572,6 +1640,7 @@ bool MergeDlcCopy(const DlcCopy& c, const Packs& p) {
   }
   if (!ok || entries == 0) {
     if (!ok) REXLOG_WARN("[svr2011] move packs: DLC {}: merging failed - the package's own plays", c.file.string());
+    if (!ok) svr2011::StartupFailed("Move packs", "could not be merged into the DLC file " + c.file.filename().string() + " - it plays without them");
     fs::remove(c.copy, ec);
     return false;
   }
@@ -1854,6 +1923,7 @@ struct MergeLock {
         fs::remove_all(dir, ec);
         continue;
       }
+      if (t == 0) svr2011::StartupStep("Waiting for another game that is preparing the mods");
       if (t == 0)
         REXLOG_INFO("[svr2011] move packs: another game is merging ({}) - waiting",
                     owner ? "process " + std::to_string(owner) : std::string("no owner yet"));
@@ -2019,13 +2089,14 @@ void SetModEntrances(const std::vector<Packs::EntryLine>& lines) {
       continue;
     const int n = std::atoi(l.name.c_str());
     scripts.insert(n);
-    if (n < 6000 && !ents.count(n)) per_dir[l.dir]++;
+    if (n < 6000 && !IsStoryScene(n) && !ents.count(n)) per_dir[l.dir]++;
   }
   for (const auto& l : lines) {
     if (l.group.rfind("EVP", 0) != 0 || l.name.empty() || l.name.find_first_not_of("0123456789") != std::string::npos)
       continue;
     const int n = std::atoi(l.name.c_str());
-    if (n >= 6000 || ents.count(n)) continue;  // (6000-9999: victory scenes, docs/VICTORY_SCENES.md; 10000+ parts)
+    // (6000-9999: victory scenes, docs/VICTORY_SCENES.md; 10000+ parts; 4000-4999: Story Designer's, cutscene_mods.h)
+    if (n >= 6000 || IsStoryScene(n) || ents.count(n)) continue;
     ModEntrance e;
     e.number = n;
     const std::string script = ScriptName(l.file);
@@ -2085,12 +2156,45 @@ bool EntranceScriptExists(int n) {
   return g_mod_scripts.count(n) != 0;
 }
 
+// Moves the installed DLC packages bring: ids with a record and category bits in a package's own misc.pac MOVS/WAZE
+// (report 723277: a Created Superstar's DLC taunts 7353 / 7430 / 7432 and 4730, chosen in CREATE A MOVE-SET, swapped
+// for the category's default in every match by NoMotionMove - their motions sit in the package's m_dlc02 / mpsp_dlc02
+// per-wrestler records under other ids, not as motion ids equal to the move's, so the motion-id rule can't see them).
+// The game plays them: never judged "no motion".
+std::vector<bool> g_dlc_moves;
+std::mutex g_dlc_moves_mutex;
+std::vector<bool> ReadDlcMoveIds(const fs::path& dlc_root) {
+  std::vector<bool> ids;
+  std::error_code ec;
+  if (dlc_root.empty() || !fs::is_directory(dlc_root, ec)) return ids;
+  size_t n = 0;
+  for (const auto& pkg : fs::directory_iterator(dlc_root, ec)) {
+    Bytes blob;
+    if (!ReadEntry(pkg.path() / "pac" / "misc.pac", "MOVS/WAZE", blob)) continue;
+    const Bytes w = svrfmt::Unpack(blob);
+    if (w.size() < 272) continue;
+    if (ids.empty()) ids.assign(65536, false);
+    for (uint32_t k = 0, c = Le32(w.data() + 4); k < c && 272 + size_t(k + 1) * 160 <= w.size(); ++k) {
+      const uint8_t* r = w.data() + 272 + size_t(k) * 160;
+      if (std::any_of(r, r + 16, [](uint8_t b) { return b != 0; }) && !ids[Le16(r + 0x90)]) ids[Le16(r + 0x90)] = true, ++n;
+    }
+  }
+  if (n) REXLOG_INFO("[svr2011] move packs: {} moves with records in the installed DLC packages' misc.pac (never judged "
+                     "\"no motion\")", n);
+  return ids;
+}
+
 void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& dlc_root) {
   if (const char* v = std::getenv("SVR2011_TEST_PLIST"); v && *v) {  // (test aid: a folder made by hand)
     g_folder = v;
     return;
   }
   const fs::path game = rex::filesystem::GetExecutableFolder();
+  {
+    std::vector<bool> dlc_moves = ReadDlcMoveIds(dlc_root);
+    std::lock_guard lock(g_dlc_moves_mutex);
+    g_dlc_moves = std::move(dlc_moves);
+  }
   if (svr2011::NoMods()) {  // (Start Without Mods: the overlay left as it is, the stock tables - no_mods.h)
     REXLOG_INFO("[svr2011] move packs: started without mods - none merged, the overlay kept");
     LoadMoveTables(game);
@@ -2107,7 +2211,8 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
   // (title mods: their belt models, pacentry lines into evt\evtobj.pac - title_mods.h)
   std::vector<fs::path> roots = {game / "Mods" / "Superstars", game / "Mods" / "Moves",
                                  game / "Mods" / "SuperstarOverlay" / "attirepacks",
-                                 game / "Mods" / "SuperstarOverlay" / "stocklooks", game / "Mods" / "Titles"};
+                                 game / "Mods" / "SuperstarOverlay" / "stocklooks", game / "Mods" / "Titles",
+                                 game / "Mods" / "SuperstarOverlay" / "cutscenes"};  // (cutscene_mods.h: generated)
   // (test aid SVR2011_TEST_PACKS=<folder>: the packs from <folder>/Superstars/*/moves and <folder>/Moves/* only -
   // a big merge timed without the player's mods; the overlay is still Mods/PacOverlay)
   if (const char* v = std::getenv("SVR2011_TEST_PACKS"); v && *v) {
@@ -2161,7 +2266,11 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
     packs = Packs{};
     stamp = std::string(kFormat) + "\n";
     std::map<std::pair<std::string, std::string>, std::set<uint16_t>> pack_ids;
+    int at = 0;
+    if (data) svr2011::StartupStep("Reading move packs", int(dirs.size()));  // (startup_pump.h: the loading bar)
     for (const auto& d : dirs) {
+      // (a mod's own moves\ folder: the mod's name; a pack with a manifest: its name=; else the folder's)
+      if (data) svr2011::StartupItem(++at, ManifestName(d.filename() == "moves" ? d.parent_path() : d));
       std::set<uint16_t> before;
       for (const auto& [id, b] : packs.waze) before.insert(id);
       for (const auto& [id, n] : packs.names) before.insert(id);
@@ -2236,7 +2345,19 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
   {
     std::ifstream old(overlay / "stamp.txt", std::ios::binary);
     std::string was((std::istreambuf_iterator<char>(old)), std::istreambuf_iterator<char>());
-    bool have = was == stamp + dlc_stamp();
+    // (the stamp holds the packs' full paths. On Windows the same folder can arrive spelled another way - the
+    // launcher's game folder as launcher.ini has it, a double-click on svr2011.exe as Explorer has it: other
+    // letter case or slashes read as "changed" and the packs were merged again, after a Preinstall too (15 Dec
+    // 2026). Compared without case and slash direction; what is written stays as it was, so stamps made
+    // before this still match. A junction or another drive letter is still another path.)
+    const auto same_stamp = [](std::string a, std::string b) {
+#if defined(_WIN32)
+      for (std::string* t : {&a, &b})
+        for (char& c : *t) c = c == '/' ? '\\' : (c >= 'A' && c <= 'Z') ? char(c + 32) : c;
+#endif
+      return a == b;
+    };
+    bool have = same_stamp(was, stamp + dlc_stamp());
     for (const auto& p : pacs) have &= fs::exists(overlay / PacPath(p), ec);
     for (size_t i = 0; i < gms.size(); ++i) have &= fs::exists(overlay / GimmickPacName(i), ec);
     have &= dlc_complete();
@@ -2326,10 +2447,14 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
     std::lock_guard lock(g_motionless_mutex);
     g_left_out.clear();
   }
+  svr2011::StartupStep("Merging move packs", int(packs.motions.size()));
+  int pac_at = 0;
   for (const auto& [pac, entries] : packs.motions) {
     svr2011::KeepWindowAlive();
+    svr2011::StartupItem(++pac_at, pac);
     ok = ok && BuildMotionPac(game, overlay, Lower(pac), entries);
   }
+  svr2011::StartupStep("Merging move packs");  // (the tables and entrances after the pacs: no count)
   {  // (the moves whose body motion a bank left out: g_motionless, and left_out.txt for the starts that don't merge)
     std::string list;
     std::lock_guard lock(g_motionless_mutex);
@@ -2388,6 +2513,7 @@ void InstallMovePacks(rex::filesystem::VirtualFileSystem* vfs, const fs::path& d
   ok = ok && WriteList(game, overlay, "plist360.h", pacs, extra) && WriteList(game, overlay, "plist360_4x3.h", pacs, extra);
   if (!ok) {
     REXLOG_WARN("[svr2011] move packs: merging failed - the game plays without them");
+    svr2011::StartupFailed("Move packs", "could not be merged - the game plays without them (the log says which file)");
     LoadMoveTables(game);
     return;
   }
@@ -2668,6 +2794,10 @@ bool NoMotionMove(uint16_t id) {
   {
     std::lock_guard lock(g_usable_mutex);
     if (g_bits.empty() || !g_bits[id]) return false;  // (no record with category bits: not this rule's)
+    std::lock_guard dlc_lock(g_dlc_moves_mutex);
+    // (an installed DLC package's move - ReadDlcMoveIds - unless a pack has ever given that id: a pack's own move
+    // under a DLC id still needs its motions checked)
+    if (!g_dlc_moves.empty() && g_dlc_moves[id] && (g_past_pack.empty() || !g_past_pack[id])) return false;
   }
   std::lock_guard lock(g_motionless_mutex);
   return !g_motion_ids.empty() && !g_motion_ids[id] && !g_pack_motion_ids.count(id);

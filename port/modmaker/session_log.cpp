@@ -454,7 +454,7 @@ std::string ModDoctor(const std::wstring& game) {
   };
   put("(set)", CheckInstalledSet());
   std::error_code ec;
-  for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes"})
+  for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes", "Cutscenes"})
     for (const auto& e : fs::directory_iterator(fs::path(game) / L"Mods" / kind, ec))
       if (e.is_directory(ec) && e.path().filename().wstring()[0] != L'.')
         put(std::string(kind) + "/" + Utf8(e.path().filename().wstring()), CheckModFolder(kind, e.path()));
@@ -463,7 +463,7 @@ std::string ModDoctor(const std::wstring& game) {
 
 // The game's side of a problem (a mod that crashes or plays wrong in the game - players aren't asked for files): its
 // newest logs (logs\svr2011_*.log) and crash notes (UserData\crashes\crash_*.txt), every installed mod's small text files
-// (manifest.txt, its moves list, moves\pack.txt, .applied), the Music folder's file names and the mod theme owners
+// (manifest.txt, its moves list, moves\pack.txt - a Moves mod's own pack.txt -, .applied), the Music folder's file names and the mod theme owners
 // (Music\.mod_themes).
 void GameFiles(const fs::path& game, const std::function<void(std::string, const std::string&)>& add) {
   std::error_code ec;
@@ -483,7 +483,7 @@ void GameFiles(const fs::path& game, const std::function<void(std::string, const
     add("game/logs/" + PathStr(p.filename()), ReadTail(p, kSmallCap));
   for (const auto& [t, p] : newest(game / L"UserData" / L"crashes", L"crash_", L".txt", 3))
     add("game/crashes/" + PathStr(p.filename()), ReadTail(p, kSmallCap));
-  for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes"})
+  for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes", "Cutscenes"})
     for (const auto& e : fs::directory_iterator(game / L"Mods" / kind, ec)) {
       if (!e.is_directory(ec) || e.path().filename().wstring()[0] == L'.') continue;
       const std::string at = std::string("game/mods/") + kind + "/" + Utf8(e.path().filename().wstring()) + "/";
@@ -494,7 +494,8 @@ void GameFiles(const fs::path& game, const std::function<void(std::string, const
         add(at + "manifest.txt", t);
         if (const std::string m = Value(t, "moves"); !m.empty()) moves = m;
       }
-      for (const fs::path f : {fs::u8path(moves), fs::path(L"moves") / L"pack.txt", fs::path(L".applied")})
+      // (a Moves mod's pack list is its own pack.txt, beside its manifest - report eb850d had none to read)
+      for (const fs::path f : {fs::u8path(moves), fs::path(L"moves") / L"pack.txt", fs::path(L"pack.txt"), fs::path(L".applied")})
         if (fs::is_regular_file(e.path() / f, ec) && fs::file_size(e.path() / f, ec) <= kSmallCap)
           add(at + PathStr(f.generic_wstring()), ReadTail(e.path() / f, kSmallCap));
     }

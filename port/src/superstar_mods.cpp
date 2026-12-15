@@ -49,6 +49,7 @@
 #include "startup_pump.h"
 #include "frame_rate.h"
 #include "cae_attire.h"
+#include "match_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -90,6 +91,7 @@
 #include "media_mods.h"
 #include "vs_styles.h"
 #include "caw_parts.h"
+#include "cutscene_mods.h"
 #include "music.h"
 #include "hd_movies.h"
 #include "user_movies.h"
@@ -179,6 +181,7 @@ struct Mod {
   uint32_t attire_pairs = 0;               // guest: 4 x {u32 name string id, s32 unlock} (sub_828C4060)
   std::string song;                 // its theme: a USER PLAYLIST name ("" = the base's)
   int movie = 0;                    // its entrance movie: a user movie id (0 = the base's)
+  fs::path theme_file, movie_file;  // (the files they came from: online_entrance_media.cpp compares them by hash)
   int music = 0;                    // a theme of the game's own (manifest music=1-253, when there's no song=; 0 = the base's)
   // every theme / movie the port has set for it (<folder>/.applied): a slot
   // still holding one of them (or the base's) follows the manifest; anything
@@ -231,6 +234,7 @@ struct Mod {
   // a save's profile for the slot made for another mod - or this one before an update - isn't kept (CheckSavedProfiles)
   uint32_t fingerprint = 0;
   uint32_t fingerprint_old = 0;  // (2.2.4's formula, with this run's theme name and movie number: marks and files from then)
+  uint32_t fingerprint_227 = 0;  // (2.2.7's: the per-attire theme / titantron in even when unused - marks written by it)
   std::vector<uint32_t> caes_set;
   std::vector<uint8_t> abilities;  // (manifest abilities=a,b,...; record +230.., up to 8)
   // its height: a factor of the base's (manifest height=1.05; 0 = the base's)
@@ -594,6 +598,7 @@ void InstallMedia(Mod& m, const fs::path& folder, const std::string& song, const
     const fs::path to = music / (theme + fs::path(song).extension().string());
     if (!music.empty() && CopyIfChanged(folder / song, to)) {
       m.song = theme;
+      m.theme_file = folder / song;
       svr2011::SetSongGain(to, song_gain);
     }
   }
@@ -608,6 +613,7 @@ void InstallMedia(Mod& m, const fs::path& folder, const std::string& song, const
     if (mp4 && !movies.empty() && fs::exists(folder / movie, ec) && svr2011::RegisterHdMovie(file, folder / movie)) ok = true;
     if (ok) {
       m.movie = svr2011::ReserveUserMovie(file);
+      m.movie_file = folder / movie;
       svr2011::FinishUserMovie(file);
     }
   }
@@ -659,18 +665,25 @@ void SetOwnMoves(uint8_t* profile, const Mod& m) {
 // saved profile read as "made for an older brock_lesnar" and was handed over at every start, his entrance and
 // move edits lost). SetEntranceMedia brings a slot's theme and movie up to date without a handover.
 // `old`: 2.2.4's formula (the name and number in) - marks and per-mod files written by it still match.
-uint32_t Fingerprint(const Mod& m, bool old = false) {
+// A key added later goes in only when the mod uses it, so every mod without it keeps the fingerprint it had: 2.2.7
+// hashed the per-attire theme / titantron (attire<N>_music= / _titantron=) for every mod, unused (-1) too, and every
+// mod slot's moveset and entrance edits were handed over as "made for an older <folder>" at the first 2.2.7 start.
+// `v227`: that formula - marks and per-mod files written by 2.2.7 still match.
+uint32_t Fingerprint(const Mod& m, bool old = false, bool v227 = false) {
   uint32_t h = 2166136261u;
   const auto add = [&](const void* p, size_t n) {
     for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 16777619u;
   };
   const auto add_int = [&](int64_t v) { add(&v, sizeof v); };
+  const auto used = [](const int (&a)[4]) { return std::any_of(std::begin(a), std::end(a), [](int v) { return v != -1; }); };
   add_int(m.base);
   for (const auto& [off, id] : m.moves) add_int(int64_t(off) << 16 | id);
   add_int(m.entrance);
   for (int e : m.attire_entrance) add_int(e);
-  for (int e : m.attire_music) add_int(e);
-  for (int e : m.attire_titantron) add_int(e);
+  if (v227 || used(m.attire_music) || used(m.attire_titantron)) {
+    for (int e : m.attire_music) add_int(e);
+    for (int e : m.attire_titantron) add_int(e);
+  }
   add(m.cae.data(), m.cae.size());
   if (old) {
     add(m.song.data(), m.song.size());
@@ -682,7 +695,9 @@ uint32_t Fingerprint(const Mod& m, bool old = false) {
   add_int(m.victory);
   return h;
 }
-bool SameVersion(const Mod& m, uint32_t fp) { return fp == m.fingerprint || fp == m.fingerprint_old; }
+bool SameVersion(const Mod& m, uint32_t fp) {
+  return fp == m.fingerprint || fp == m.fingerprint_old || fp == m.fingerprint_227;
+}
 
 // A created entrance's part of the entrance block (docs/ENTRANCE_ATTIRES.md 1): the five scene parts (34 bytes each
 // from +0x1C: motion +14, pyro +10 (5000 = none), ...) and the created-entrance flags +0xC6..+0xC9 (+0xC7 != 0: the
@@ -761,6 +776,100 @@ void SetEntranceMedia(uint8_t* profile, const Mod& m, const uint8_t* base_profil
     REXLOG_INFO("[svr2011] superstar mods: id {} entrance: music {}{}, movie {}", m.slot,
                 int(e[kMusic] << 8 | e[kMusic + 1]), m.song.empty() ? "" : " (" + m.song + ")",
                 int(e[kMovie] << 8 | e[kMovie + 1]));
+}
+
+// What a player can change in a mod slot's profile with CREATE A MOVESET / CREATE AN ENTRANCE: the move block, the
+// entrance numbers and the created entrance's parts - FNV-1a over them. Not the theme and movie (the port's to set,
+// SetEntranceMedia). A slot whose saved profile hashes as the mod's own profile did when the save was written was never
+// edited: a newer version of the mod may replace it. One that differs holds the player's edits: kept, whatever the
+// mod's version (CheckSavedProfiles, ReadModSave).
+uint32_t OwnHash(const uint8_t* profile) {
+  uint32_t h = 2166136261u;
+  const auto add = [&](uint32_t from, uint32_t to) {
+    for (uint32_t i = from; i < to; ++i) h = (h ^ profile[i]) * 16777619u;
+  };
+  add(0, kEntrance);
+  add(kEntrance + 0x14, kEntrance + 0x1A);
+  add(kEntrance + kCaeFrom, kEntrance + kCaeTo);
+  return h;
+}
+// The same, in two parts (2.2.8, the user: an update brings the mod's new moves to a slot whose entrance the player
+// edited, and the other way round): the moves part - everything before the entrance block (the moves) - and the
+// entrance part - the entrance numbers and the created entrance. Each part of a slot is the player's if it differs
+// from the mod's own at the save, else the mod's new one goes in (CheckSavedProfiles, ReadModSave).
+uint32_t OwnHashMoves(const uint8_t* profile) {
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < kEntrance; ++i) h = (h ^ profile[i]) * 16777619u;
+  return h;
+}
+uint32_t OwnHashEntrance(const uint8_t* profile) {
+  uint32_t h = 2166136261u;
+  for (uint32_t i = kEntrance + 0x14; i < kEntrance + 0x1A; ++i) h = (h ^ profile[i]) * 16777619u;
+  for (uint32_t i = kEntrance + kCaeFrom; i < kEntrance + kCaeTo; ++i) h = (h ^ profile[i]) * 16777619u;
+  return h;
+}
+// The profile the mod itself gives its slot (as a handover makes it, ApplyRecords): the base's, with the slot's Threads
+// entries, the mod's own moves and entrance and its created entrance. false: the base isn't in the roster.
+bool OwnProfile(const uint8_t* base, const Mod& m, uint8_t* out) {
+  const uint32_t bi = svr2011::RosterIndex(base, m.base);
+  if (bi >= 512) return false;
+  const uint8_t* bp = base + svr2011::RosterEntry(kProfiles, kProfileSize, bi);
+  std::memcpy(out, bp, kProfileSize);
+  svr2011::ThreadsSlots(out, m.folder);
+  SetOwnMoves(out, m);
+  SetCaeParts(out + kEntrance, m, bp + kEntrance);
+  return true;
+}
+// A slot whose saved profile the player edited in one part only (OwnHashMoves / OwnHashEntrance): the other part from
+// the mod's own profile now - the moves part as a whole, the entrance part's numbers and created entrance (then the
+// theme and movie brought up to date as for any slot, SetEntranceMedia). `bp`: the base's profile.
+void TakeOwnParts(const uint8_t* base, const Mod& m, uint8_t* sp, const uint8_t* bp, bool moves, bool entrance) {
+  std::vector<uint8_t> own(kProfileSize);
+  if ((!moves && !entrance) || !OwnProfile(base, m, own.data())) return;
+  if (moves) std::memcpy(sp, own.data(), kEntrance);
+  if (entrance) {
+    std::memcpy(sp + kEntrance + 0x14, own.data() + kEntrance + 0x14, 6);
+    std::memcpy(sp + kEntrance + kCaeFrom, own.data() + kEntrance + kCaeFrom, kCaeTo - kCaeFrom);
+    SetEntranceMedia(sp, m, bp);
+  }
+}
+
+// The guard against another reset of every player's edits: the fingerprints (all three formulas) and the own hash of
+// fixed fixture mods must stay these values. A change to Fingerprint() or OwnHash() that alters one logs an error at
+// every start - and so in every test run's error count - until the old value is still accepted (SameVersion) and the
+// table is brought up to date with it. (Fixtures: a mod with moves and an entrance; one with a theme, victory and
+// per-attire entrances; one with the per-attire theme and titantron in use.)
+void FingerprintSelfCheck() {
+  struct Fixture {
+    const char* name;
+    uint32_t fp, fp_old, fp_227;
+  };
+  static constexpr Fixture kExpect[] = {
+      {"moves", 0x3ADC4370, 0xCAD917D4, 0xD036AEB0},
+      {"theme", 0xD5E2439F, 0x4CCBC374, 0xD95BEBDF},
+      {"attire_media", 0xB64F4349, 0x0ACB2E1F, 0xB64F4349},
+  };
+  static constexpr uint32_t kOwnExpect = 0x3D69FBBD, kOwnMovesExpect = 0x408919C5, kOwnEntranceExpect = 0xDCA4BFBD;
+  Mod f[3];
+  f[0].base = 112, f[0].moves = {{0x006, 745}, {0x008, 7014}, {0x022, 3583}}, f[0].entrance = 535;
+  f[1].base = 105, f[1].moves = {{0x010, 7013}}, f[1].music = 42, f[1].victory = 3, f[1].attire_entrance[1] = 512;
+  f[1].song = "Theme", f[1].movie = 744;
+  f[2].base = 120, f[2].entrance = 505, f[2].attire_music[0] = 17, f[2].attire_titantron[2] = 9;
+  std::string bad;
+  for (int i = 0; i < 3; ++i) {
+    const uint32_t a = Fingerprint(f[i]), b = Fingerprint(f[i], true), c = Fingerprint(f[i], false, true);
+    if (a != kExpect[i].fp || b != kExpect[i].fp_old || c != kExpect[i].fp_227)
+      bad += fmt::format(" {}: {:08X} {:08X} {:08X}", kExpect[i].name, a, b, c);
+  }
+  uint8_t prof[kProfileSize];
+  for (uint32_t i = 0; i < kProfileSize; ++i) prof[i] = uint8_t(i * 7 + 3);
+  if (const uint32_t o = OwnHash(prof); o != kOwnExpect) bad += fmt::format(" own: {:08X}", o);
+  if (const uint32_t o = OwnHashMoves(prof); o != kOwnMovesExpect) bad += fmt::format(" own moves: {:08X}", o);
+  if (const uint32_t o = OwnHashEntrance(prof); o != kOwnEntranceExpect) bad += fmt::format(" own entrance: {:08X}", o);
+  if (!bad.empty())
+    REXLOG_ERROR("[svr2011] superstar mods: the mod fingerprint / own-profile hash changed (now{}) - every player's mod "
+                 "slot edits would be handed over: keep the old values accepted (SameVersion) and update "
+                 "FingerprintSelfCheck's table", bad);
 }
 
 // <folder>/.applied: "song=<name>" / "movie=<id>" / "music=<id>" / "entrance=<n>" lines, all ever set.
@@ -979,6 +1088,7 @@ bool FitModelBudget(svrfmt::Bytes& pac, std::string& notes) {
 }
 
 void LoadMods() {
+  FingerprintSelfCheck();  // (an error line if the formula changed: every test run counts it)
   if (svr2011::NoMods()) return;  // (Start Without Mods: no_mods.h)
   std::error_code ec;
   const fs::path dir = g_game / "Mods" / "Superstars";
@@ -1083,8 +1193,11 @@ void LoadMods() {
     }
     return 0;
   };
+  svr2011::StartupStep("Installing superstar mods", int(sources.size()));  // (startup_pump.h: the loading bar)
+  int source_at = 0;
   for (const auto& [f, temp] : sources) {
     svr2011::KeepWindowAlive();  // (startup_pump.h)
+    svr2011::StartupItem(++source_at, f.filename().string());
     const fs::path& ov = temp ? online_overlay : overlay;
     const std::string guest = temp ? "smods:\\online\\" : "smods:\\";
     Mod m;
@@ -1108,7 +1221,10 @@ void LoadMods() {
       while (std::fgets(line, sizeof line, t)) {
         std::string l = line;
         while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
-        if (l.rfind("name=", 0) == 0) m.name = l.substr(5);
+        if (l.rfind("name=", 0) == 0) {
+          m.name = l.substr(5);
+          svr2011::StartupItem(source_at, m.name);  // (the mod's own name, not its folder's)
+        }
         if (l.rfind("short=", 0) == 0) m.short_name = l.substr(6);
         if (l.rfind("base=", 0) == 0) m.base = uint32_t(std::atoi(l.c_str() + 5));
         if (l.rfind("song=", 0) == 0) song = l.substr(5);
@@ -1203,6 +1319,7 @@ void LoadMods() {
     }
     if (m.base < 100 || m.base > 321) {
       REXLOG_WARN("[svr2011] superstar mods: {} has no base= character (100-321)", m.folder);
+      svr2011::StartupFailed(m.name, "its manifest names no superstar to build on (base=) - left out");
       continue;
     }
     if (!m.voice.empty() && !fs::exists(m.voice, ec)) m.voice.clear();
@@ -1261,6 +1378,7 @@ void LoadMods() {
     if (!m.slot) {
       REXLOG_WARN("[svr2011] superstar mods: only {} fit, {} left out (switch another mod off to make room)",
                   std::size(kPool), m.folder);
+      svr2011::StartupFailed(m.name, "no superstar slot left - switch another superstar mod off to make room");
       if (!temp) left_out.push_back(m.folder);
       continue;
     }
@@ -1268,12 +1386,14 @@ void LoadMods() {
         svr2011::BigRosterGiveIndex(g_memory->virtual_membase(), m.slot, m.base) >= svr2011::kMaxIndices) {
       REXLOG_WARN("[svr2011] superstar mods: big roster - no table entry left for {} (id {}) - left out", m.folder,
                   m.slot);
+      svr2011::StartupFailed(m.name, "no roster place left - switch another superstar mod off to make room");
       if (!temp) left_out.push_back(m.folder);
       continue;
     }
     m.key = key_of(m.folder, temp);
     if (!m.key) {
       REXLOG_WARN("[svr2011] superstar mods: no key left for {} ({} at most) - left out", m.folder, kLastKey - kFirstKey + 1);
+      svr2011::StartupFailed(m.name, "no mod number left - remove a superstar mod you no longer use");
       if (!temp) left_out.push_back(m.folder);
       continue;
     }
@@ -1302,6 +1422,7 @@ void LoadMods() {
       svrfmt::Bytes ch;
       if (!svrfmt::ReadFile((f / "ch.pac").string(), ch)) {
         REXLOG_WARN("[svr2011] superstar mods: {}: ch.pac is not a character model pac (EPK8 with EMD models)", m.folder);
+        svr2011::StartupFailed(m.name, "its model file (ch.pac) can't be read - left out");
         continue;
       }
       std::string notes;
@@ -1309,12 +1430,14 @@ void LoadMods() {
         REXLOG_WARN("[svr2011] superstar mods: {}: model over the match's 768 KB per-wrestler budget ({} pages "
                     "at most):{} - left out, it would crash the match load (tools/model_budget.py)",
                     m.folder, svr2011::ModelPageLimit(), notes);
+        svr2011::StartupFailed(m.name, "its model is too big for a match - left out");
         left_out.push_back(m.folder);
         continue;
       }
       if (!notes.empty()) REXLOG_INFO("[svr2011] superstar mods: {}: model:{}", m.folder, notes);
       if (!RenameModel(ch, m.key, -1, 0, drop) || !svrfmt::WriteFile((ov / nm).string(), ch)) {
         REXLOG_WARN("[svr2011] superstar mods: {}: ch.pac is not a character model pac (EPK8 with EMD models)", m.folder);
+        svr2011::StartupFailed(m.name, "its model file (ch.pac) is not a superstar model, or its copy can't be written - left out");
         continue;
       }
       MarkCurrent(ov / nm, {f / "ch.pac", f / "manifest.txt"});
@@ -1369,6 +1492,10 @@ void LoadMods() {
                 temp ? " - fetched from the session's host, this run only" : "");
     m.fingerprint = Fingerprint(m);
     m.fingerprint_old = Fingerprint(m, true);
+    m.fingerprint_227 = Fingerprint(m, false, true);
+    if (std::getenv("SVR2011_TEST_SLOT_LOG"))  // (test aid: marks for a test save are written by hand from these)
+      REXLOG_INFO("[svr2011] superstar mods: test - {} fingerprint {:08X} (2.2.4's {:08X}, 2.2.7's {:08X})", m.folder,
+                  m.fingerprint, m.fingerprint_old, m.fingerprint_227);
     if (!m.victory_song.empty()) svr2011::SetVictoryTrack(m.slot, m.victory_song, m.victory_gain);
     g_mods.push_back(std::move(m));
   }
@@ -1865,6 +1992,7 @@ std::mutex g_slots_mutex;
 struct Kept {
   uint32_t slot = 0;
   svrfmt::Bytes record, profile;
+  bool take_moves = false, take_entrance = false;  // (per-mod saves: a part of `profile` the mod's update replaces)
 };
 std::vector<Kept> g_kept;
 void RecordStubs(uint8_t* base);     // (per-mod saves, below)
@@ -2112,6 +2240,9 @@ bool SameName(const char* a, const std::string& b) {
 }
 
 std::set<uint32_t> g_stale;  // slots to hand over at this load's ApplyRecords
+// slots whose saved profile the player edited in one part only: (take the mod's moves, take its entrance) at this
+// load's ApplyRecords (TakeOwnParts) - the rest of the profile, the player's, kept
+std::map<uint32_t, std::pair<bool, bool>> g_take_parts;
 fs::file_time_type g_marks_seen;
 fs::path MarksFile() { return g_save_file.empty() ? fs::path() : g_save_file.parent_path() / ".universe" / "mod_profiles.txt"; }
 fs::file_time_type SaveWriteTime() {
@@ -2120,18 +2251,31 @@ fs::file_time_type SaveWriteTime() {
   return ec ? fs::file_time_type{} : t;
 }
 
-void WriteMarks() {
+// A line: id, folder, fingerprint, the mod's name, and (from 2.2.8) "own=" the OwnHash of the profile the mod itself
+// gives the slot now - at the next load a saved profile that still hashes so was never edited (CheckSavedProfiles).
+void WriteMarks(const uint8_t* base) {
   const fs::path f = MarksFile();
   if (f.empty()) return;
   std::error_code ec;
   fs::create_directories(f.parent_path(), ec);
   if (FILE* t = std::fopen(f.string().c_str(), "wb")) {
+    std::vector<uint8_t> own(kProfileSize);
     for (const auto& m : g_mods)
       if (!m.temp) {
         std::string name = m.name;  // (the mod's display name now: an update that renames it is still it)
         for (char& c : name)
           if (c == '\t' || c == '\n' || c == '\r') c = ' ';
-        std::fprintf(t, "%u\t%s\t%08X\t%s\n", m.slot, m.folder.c_str(), m.fingerprint, name.c_str());
+        std::fprintf(t, "%u\t%s\t%08X\t%s", m.slot, m.folder.c_str(), m.fingerprint, name.c_str());
+        if (OwnProfile(base, m, own.data())) {
+          // (own= kept for older games; ownm= / owne= the two parts, from 2.2.8: CheckSavedProfiles decides each)
+          std::fprintf(t, "\town=%08X\townm=%08X\towne=%08X", OwnHash(own.data()), OwnHashMoves(own.data()),
+                       OwnHashEntrance(own.data()));
+          if (const uint32_t si = svr2011::RosterIndex(base, m.slot); si < 512 && std::getenv("SVR2011_TEST_SLOT_LOG"))
+            REXLOG_INFO("[svr2011] superstar mods: test - id {} ({}) own {:08X}, the slot's profile now {:08X}", m.slot,
+                        m.folder, OwnHash(own.data()),
+                        OwnHash(base + svr2011::RosterEntry(kProfiles, kProfileSize, si)));
+        }
+        std::fprintf(t, "\n");
       }
     std::fclose(t);
   }
@@ -2141,6 +2285,7 @@ void WriteMarks() {
 void CheckSavedProfiles(uint8_t* base) {
   constexpr size_t kHeader = 0x18, kSaveProfiles = 0x3C160;
   g_stale.clear();
+  g_take_parts.clear();
   {
     std::lock_guard lock(g_owned_mutex);
     g_owned.clear();  // (a save loaded: who owns each slot is this save's, below and in ApplyRecords)
@@ -2148,24 +2293,39 @@ void CheckSavedProfiles(uint8_t* base) {
   }
   g_marks_seen = SaveWriteTime();  // (the save just loaded: not a write)
   svrfmt::Bytes file;
-  if (g_save_file.empty() || !svrfmt::ReadFile(g_save_file.string(), file) ||
-      file.size() < kHeader + kSaveProfiles + 512 * kProfileSize)
-    return;
+  const bool read = !g_save_file.empty() && svrfmt::ReadFile(g_save_file.string(), file);
+  if (std::getenv("SVR2011_TEST_SLOT_LOG"))
+    REXLOG_INFO("[svr2011] superstar mods: test - saved profiles checked: {} ({} bytes)", g_save_file.string(),
+                read ? file.size() : 0);
+  if (!read || file.size() < kHeader + kSaveProfiles + 512 * kProfileSize) return;
   struct Mark {
     std::string folder;
     uint32_t fp = 0;
     std::string name;  // (the mod's display name at the write; "" in a mark from before 2.2.6)
+    bool has_own = false;  // (the own= hash: from 2.2.8)
+    uint32_t own = 0;
+    bool has_parts = false;  // (ownm= / owne=: the two parts, from 2.2.8's split)
+    uint32_t own_moves = 0, own_entrance = 0;
   };
   std::map<uint32_t, Mark> marks;
   if (FILE* t = std::fopen(MarksFile().string().c_str(), "rb")) {
-    char line[600];
+    char line[700];
     while (std::fgets(line, sizeof line, t)) {
       char folder[512] = {}, name[128] = {};
-      unsigned id = 0, fp = 0;
+      unsigned id = 0, fp = 0, own = 0;
       int at = 0;
       if (std::sscanf(line, "%u\t%511[^\t]\t%x%n", &id, folder, &fp, &at) == 3) {
-        if (line[at] == '\t') std::sscanf(line + at + 1, "%127[^\r\n]", name);
-        marks[id] = {folder, fp, name};
+        Mark mk{folder, fp, ""};
+        if (line[at] == '\t' && std::sscanf(line + at + 1, "%127[^\t\r\n]", name) == 1) mk.name = name;
+        // (own= found by its tab and key, not after the name: an empty name (manifest "name=") or one past 127
+        // characters left the field unread - the slot then kept its profile and the mod's updates never reached it)
+        if (const char* o = std::strstr(line + at, "\town="); o && std::sscanf(o + 5, "%x", &own) == 1)
+          mk.has_own = true, mk.own = own;
+        unsigned om = 0, oe = 0;
+        if (const char* a = std::strstr(line + at, "\townm="), *b = std::strstr(line + at, "\towne=");
+            a && b && std::sscanf(a + 6, "%x", &om) == 1 && std::sscanf(b + 6, "%x", &oe) == 1)
+          mk.has_parts = true, mk.own_moves = om, mk.own_entrance = oe;
+        marks[id] = mk;
       }
     }
     std::fclose(t);
@@ -2176,12 +2336,48 @@ void CheckSavedProfiles(uint8_t* base) {
     if (si >= 512) continue;
     const uint8_t* p = file.data() + kHeader + kSaveProfiles + si * kProfileSize;
     if (std::getenv("SVR2011_TEST_SLOT_LOG"))
-      REXLOG_INFO("[svr2011] superstar mods: test - id {} is save index {} (id 100's: {}), fingerprint {:08X}", m.slot,
-                  si, svr2011::RosterIndex(base, 100), m.fingerprint);
+      REXLOG_INFO("[svr2011] superstar mods: test - id {} is save index {} (id 100's: {}), fingerprint {:08X}, saved "
+                  "profile own hash {:08X}", m.slot, si, svr2011::RosterIndex(base, 100), m.fingerprint, OwnHash(p));
     if (IsBlank(m.slot, p)) continue;  // (the placeholder saved: the mod's own profile goes in anyway)
     std::string why;
     if (const auto k = marks.find(m.slot); k != marks.end()) {
-      if (k->second.folder != m.folder) why = "made for " + k->second.folder;
+      // The same mod in the slot is never handed over for its version alone - a fingerprint differs after every
+      // update of the port's formula as well as the mod's (2.2.5's movie number, 2.2.7's per-attire keys: each wiped
+      // every player's edits). A saved profile that still hashes as the mod's own profile did at the save (own=) was
+      // never edited: the updated mod's own goes in, so its author's changes arrive. One that differs holds the
+      // player's edits: kept (the theme and movie still brought up to date, SetEntranceMedia). No own= (a mark from
+      // before 2.2.8): kept.
+      // (test aid SVR2011_TEST_SLOT_OLD_RULE=1: 2.2.7's rule - any other fingerprint hands over)
+      static const bool old_rule = std::getenv("SVR2011_TEST_SLOT_OLD_RULE") != nullptr;
+      bool keep_edits = false;
+      if (k->second.folder == m.folder && !SameVersion(m, k->second.fp) && !old_rule) {
+        // (2.2.8: with ownm= / owne= each part on its own - a part the player didn't edit takes the update, the
+        // other keeps the player's edits; a mark with own= only: the whole profile as one, as 2.2.7.1's own rule)
+        const bool moves_unedited = k->second.has_parts && OwnHashMoves(p) == k->second.own_moves;
+        const bool entrance_unedited = k->second.has_parts && OwnHashEntrance(p) == k->second.own_entrance;
+        if (k->second.has_parts && moves_unedited != entrance_unedited) {
+          keep_edits = true;
+          g_take_parts[m.slot] = {moves_unedited, entrance_unedited};
+          REXLOG_INFO("[svr2011] superstar mods: id {} ({}) - an update of the mod: the {} the player didn't edit "
+                      "take the update, the player's {} kept", m.slot, m.folder,
+                      moves_unedited ? "moves" : "entrance", moves_unedited ? "entrance" : "moves");
+        } else if (k->second.has_parts ? moves_unedited && entrance_unedited
+                                       : k->second.has_own && OwnHash(p) == k->second.own) {
+          why = "an update of " + m.folder + ", the slot never edited";
+        } else {
+          keep_edits = true;
+          REXLOG_INFO("[svr2011] superstar mods: id {} ({}) - the mod is another version than at the save; the save's "
+                      "profile {}: kept", m.slot, m.folder,
+                      k->second.has_own ? "holds the player's edits" : "is kept (a save from before 2.2.8)");
+        }
+      }
+      if (!why.empty() || keep_edits) {
+        if (keep_edits) {
+          SetOwned(m.slot);
+          std::lock_guard lock(g_owned_mutex);
+          if (!k->second.name.empty()) g_marked_name[m.slot] = k->second.name;
+        }
+      } else if (k->second.folder != m.folder) why = "made for " + k->second.folder;
       else if (!SameVersion(m, k->second.fp)) why = "made for an older " + m.folder;
       else {
         SetOwned(m.slot);  // (this mod's, this version: a renamed record stays its)
@@ -2224,12 +2420,19 @@ void MarksTick(uint8_t* base) {
                   m.slot, m.folder, ent, mv, m.entrance, m.moves.empty() ? 0 : m.moves[0].second);
     }
   }
+  // (test aid SVR2011_TEST_WRITE_MARKS=<s>: the marks written once that many seconds after the start, as a save would)
+  if (static const int at = std::getenv("SVR2011_TEST_WRITE_MARKS") ? std::atoi(std::getenv("SVR2011_TEST_WRITE_MARKS")) : 0;
+      at > 0) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    static bool done = false;
+    if (!done && std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(at)) done = true, WriteMarks(base);
+  }
   const auto t = SaveWriteTime();
   if (t == fs::file_time_type{} || t == g_marks_seen) return;
   const bool first = g_marks_seen == fs::file_time_type{};
   g_marks_seen = t;
   if (first) return;  // (the save there at the start: not one written now)
-  WriteMarks();
+  WriteMarks(base);
 }
 
 // A mod's record selectable: a fetched one (temp) only while the game is online (its lobby and matches) - the
@@ -2290,6 +2493,12 @@ void ApplyRecords(uint8_t* base) {
       if (k) {
         std::memcpy(sp, k->profile.data(), kProfileSize);
         svr2011::ThreadsSlots(sp, m.folder);  // (Threads slots: kept by folder)
+        if (k->take_moves || k->take_entrance) {  // (the .dat's one unedited part: the mod's update - ReadModSave)
+          TakeOwnParts(base, m, sp, bp, k->take_moves, k->take_entrance);
+          if (FirstTime(fmt::format("take parts {}", m.slot)))
+            REXLOG_INFO("[svr2011] per-mod saves: id {} ({}) - the update's {} put in, the player's {} kept", m.slot,
+                        m.folder, k->take_moves ? "moves" : "entrance", k->take_moves ? "entrance" : "moves");
+        }
       } else {
         std::memcpy(sp, bp, kProfileSize);
         svr2011::ThreadsSlots(sp, m.folder);  // (not the base's Threads slots)
@@ -2318,7 +2527,15 @@ void ApplyRecords(uint8_t* base) {
       g_handed[m.slot] = {svrfmt::Bytes(sp, sp + kProfileSize), kHandoverFrames};  // (RedoHandovers)
       REXLOG_INFO("[svr2011] superstar mods: profile {} -> id {} (its saved profile was another mod's)", m.base, m.slot);
     }
-    const bool same_name = !std::strncmp(reinterpret_cast<char*>(sr + kFullName), m.name.c_str(), kNameLen - 1);
+    // (an update of the mod, the slot edited in one part: the other part from the mod's new version - CheckSavedProfiles)
+    if (const auto tp = g_take_parts.find(m.slot); tp != g_take_parts.end() && !stale) {
+      TakeOwnParts(base, m, sp, bp, tp->second.first, tp->second.second);
+      g_handed[m.slot] = {svrfmt::Bytes(sp, sp + kProfileSize), kHandoverFrames};  // (RedoHandovers)
+      REXLOG_INFO("[svr2011] superstar mods: id {} ({}) - the update's {} put in, the player's {} kept", m.slot, m.folder,
+                  tp->second.first ? "moves" : "entrance", tp->second.first ? "entrance" : "moves");
+      g_take_parts.erase(tp);
+    }
+    const bool same_name =!std::strncmp(reinterpret_cast<char*>(sr + kFullName), m.name.c_str(), kNameLen - 1);
     // A player's rename changes the full name only (+34); the second name (+102) stays the one the mod's record
     // was given (354d4e: "Mitsuharu Misawa" renamed, +102 kept). A record with another second name is another
     // mod's, left in the save on this id - a removed mod's (report e5c301, 2.2.5: "Cody Rhodes" on 148 in both names,
@@ -2923,7 +3140,8 @@ REX_HOOK_RAW(sub_828C3318) {
 // never does and the next thing is the menu's load. That's logged with what the mod asks for.
 // (test aid: SVR2011_TEST_CAE_BACKOUT=1 - a scene asked for doesn't count, so leaving the editor logs the line)
 namespace {
-std::atomic<uint32_t> g_cae_picked{0};
+constexpr uint32_t kNoPick = ~0u;  // (0 is a superstar: the Created Superstar in save slot 0)
+std::atomic<uint32_t> g_cae_picked{kNoPick};
 std::atomic<int64_t> g_cae_picked_at{0};
 }  // namespace
 namespace svr2011 {
@@ -2933,11 +3151,11 @@ void CaePicked(uint32_t id) {
 }
 void CaeSceneAsked() {
   static const bool test = std::getenv("SVR2011_TEST_CAE_BACKOUT") != nullptr;
-  if (!test) g_cae_picked = 0;
+  if (!test) g_cae_picked = kNoPick;
 }
 void CaeMenuLoads() {
-  const uint32_t id = g_cae_picked.exchange(0);
-  if (!id) return;
+  const uint32_t id = g_cae_picked.exchange(kNoPick);
+  if (id == kNoPick) return;
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch() -
                                                     std::chrono::steady_clock::duration(g_cae_picked_at.load())).count();
   const Mod* m = ModOf(id);
@@ -3172,6 +3390,15 @@ REX_HOOK_RAW(sub_826B87B0) {
     // (a part a saved CAW names that no pac has - its mod gone, or another machine's: that category's first)
     if (!ctx.r3.u32 && uint32_t(asked.lr) != 0x826A17FC)
       if (const uint32_t alias = svr2011::CawPartsMissing(reinterpret_cast<const char*>(base + asked.r4.u32))) {
+        const auto lr = ctx.lr;
+        ctx = asked;
+        ctx.lr = lr;
+        ctx.r4.u64 = alias;
+        __imp__sub_826B87B0(ctx, base);
+      }
+    // (a modded cutscene's picture in Story Designer's lists: cutscene_mods.h)
+    if (!ctx.r3.u32)
+      if (const uint32_t alias = svr2011::ScenePictureMissing(reinterpret_cast<const char*>(base + asked.r4.u32))) {
         const auto lr = ctx.lr;
         ctx = asked;
         ctx.lr = lr;
@@ -3568,17 +3795,24 @@ bool BankLog() {
 }
 int64_t g_bank_wait_from = 0, g_bank_last_ask = 0;
 bool g_bank_told = false;
+int64_t g_bank_told_at = 0;  // (ms: when the bell's hold last finished - a later match's fallback isn't held by it)
 std::vector<uint32_t> g_bank_waited_for;
 thread_local bool t_match_sequencer = false;  // (inside the match's sequencer: sub_82320DD0)
 uint32_t g_ready_args[2] = {};  // (sub_825FF618's last run: r3 r4)
 int64_t g_ready_args_at = 0, g_ready_called_at = 0;
 int g_ready_calls = 0;
-uint32_t g_fb_clock = 0;  // (the fallback: the match clock last seen, readyings this match, the last one, its ids)
+// (the fallback: the match it is for - MatchPlacements() as last seen, and since when (ms) - readyings this match, the
+// last one, its ids. Report 80167f: keyed to the match clock (0x82E3CD0C) it ran at the character select - that clock
+// counts there too - and was used up before the match)
+uint32_t g_fb_placements = 0;
+int64_t g_fb_from = 0;
 int g_fb_calls = 0;
 int64_t g_fb_last = 0;
 bool g_fb_logged = false;
 std::vector<uint32_t> g_fb_ids;
-thread_local bool t_fb_running = false;
+uint32_t g_last_loader = 0;  // (the commentary loader last seen: sub_825FF060's r3)
+std::vector<std::pair<uint32_t, uint32_t>> g_fb_missing;  // (its last frame: slot, id wanted and not loaded)
+uint32_t g_fb_wrestlers = 0;  // (the match placed last: its wrestlers' persons 0-5, a bit each)
 // (report 278f37, log only: a player's 2.2.5 / 2.2.6 logs had no "commentary banks:" line in any match - the hold
 // below never passed its checks there. While a wrestler's bank stays missing 10 s, one line says what the bell's check
 // saw: its calls, how many inside the match's sequencer, the stages' vtables there, the sequencers' vtables)
@@ -3605,54 +3839,31 @@ REX_HOOK_RAW(sub_825FF060) {
   __imp__sub_825FF060(ctx, base);
   const uint32_t people = Rd32(base + 0x82EC1A68);
   if (!loader || !people || !Rd32(base + 0x82EDEA88)) return;
-  std::vector<uint32_t> missing;
+  std::vector<uint32_t> missing;                         // (the hold's and the gate's: slots with a sound object)
+  std::vector<std::pair<uint32_t, uint32_t>> fb_missing;  // (the fallback's: slot, id - with an object or not)
   std::string table;
   PPCContext c = entry;
   for (uint32_t i = 0; i < 9; ++i) {
     const uint32_t e = loader + 268 + i * 12;
-    if (BankLog())
-      table += fmt::format(" {}:{}/{:08X}/{}", i, Rd32(base + e), Rd32(base + e + 4),
-                           Rd32(base + e + 4) ? Rd16(base + Rd32(base + e + 4) + 4) : 0);
-    if (!Rd32(base + e + 4)) continue;
+    table += fmt::format(" {}:{}/{:08X}/{}", i, Rd32(base + e), Rd32(base + e + 4),
+                         Rd32(base + e + 4) ? Rd16(base + Rd32(base + e + 4) + 4) : 0);
     const uint32_t p = CallR3(c, base, sub_8257C280, people, i);
     if (!p) continue;
     uint32_t id = CallR3(c, base, sub_828B7028, Rd32(base + p));
     if (id >= 50 && id < 70) id += 9950;
     if (CallR3(c, base, sub_828B6CB0, id)) id = uint32_t(int16_t(CallR3(c, base, sub_828B5B48, Rd32(base + 0x82EDEA88), i)) + 1);
-    if (!id || !CallR3(c, base, sub_825FDCD8, id)) continue;
-    if (Rd32(base + e) != id) missing.push_back(id);
+    if (!id || id == 512 || !CallR3(c, base, sub_825FDCD8, id)) continue;  // (512: an empty person - no one)
+    table += fmt::format("={}", id);  // (this slot's person, with commentary)
+    if (Rd32(base + e) == id) continue;
+    // (report 80167f: for the fallback a person whose sound slot has no object yet counts too - the loader skips
+    // him until his slot is readied; CommBanksFrame keeps only the match's own people - the list holds others)
+    fb_missing.emplace_back(i, id);
+    if (Rd32(base + e + 4)) missing.push_back(id);
   }
-  uint32_t fb_args[2] = {};  // (the fallback below: the readying to run, after the lock)
   std::unique_lock<std::mutex> lock(g_bank_mutex);
   const int64_t seen = NowMs();
-  // The fallback (report 278f37, 2.2.7): the hold at the bell only runs where the match's sequencer and its entrance
-  // stage are the ones it knows - a player's 2.2.5 / 2.2.6 logs had no "commentary banks:" line in any match, and with
-  // ENTRANCES off some wrestlers' banks never came. So in a match's first 10 s (its clock, 0x82E3CD0C), offline, with
-  // the bell's check not seen this match and a bank still missing: the slots readied and the loader run as the game
-  // does as an entrance starts (sub_825FF618, its last arguments - the commentary object, checked to own this
-  // loader), every 2 s, 5 times at most. One line per match. Test aid SVR2011_TEST_BANK_FALLBACK_ONLY=1: the hold
-  // at the bell does nothing (as on the player's PC), so the fallback alone is seen.
-  {
-    const uint32_t clock = Rd32(base + 0x82E3CD0C);
-    if (clock < g_fb_clock) g_fb_calls = 0, g_fb_logged = false, g_fb_ids.clear();  // (a new match)
-    g_fb_clock = clock;
-    static const bool fb_off = std::getenv("SVR2011_TEST_BANK_FALLBACK_OFF") != nullptr;  // (test aid: as 2.2.6)
-    if (!fb_off && !missing.empty() && !g_bank_told && !t_fb_running && clock > 0 && clock < 600 && g_fb_calls < 5 &&
-        seen - g_fb_last >= 2000 && g_ready_args[0] && Rd32(base + g_ready_args[0] + 20) == loader &&
-        !svr2011::P2POnlineMode()) {
-      fb_args[0] = g_ready_args[0], fb_args[1] = g_ready_args[1], g_fb_last = seen, ++g_fb_calls;
-      for (uint32_t id : missing)
-        if (std::find(g_fb_ids.begin(), g_fb_ids.end(), id) == g_fb_ids.end()) g_fb_ids.push_back(id);
-    }
-    if (g_fb_calls && !g_fb_logged && (missing.empty() || clock >= 600)) {
-      g_fb_logged = true;
-      std::string ids, left;
-      for (uint32_t id : g_fb_ids) ids += fmt::format(" {}", id);
-      for (uint32_t id : missing) left += fmt::format(" {}", id);
-      REXLOG_INFO("[svr2011] commentary banks: fallback - readied {}x in the match's first seconds for{}; {} at clock {}",
-                  g_fb_calls, ids, missing.empty() ? std::string("all loaded") : "still missing:" + left, clock);
-    }
-  }
+  g_last_loader = loader;
+  g_fb_missing = std::move(fb_missing);
   if (missing.empty()) {
     g_gate_missing_from = 0, g_gate_logged = false;
   } else if (!g_gate_missing_from) {
@@ -3671,16 +3882,65 @@ REX_HOOK_RAW(sub_825FF060) {
   }
   g_banks_missing = std::move(missing);
   g_banks_seen_at = seen;
-  if (BankLog()) g_banks_table = std::move(table);
-  lock.unlock();
-  if (fb_args[0]) {
-    t_fb_running = true;
-    PPCContext f = entry;
-    f.r3.u64 = fb_args[0], f.r4.u64 = fb_args[1];
-    sub_825FF618(f, base);
-    t_fb_running = false;
-  }
+  g_banks_table = std::move(table);
 }
+
+// The fallback (report 278f37, 2.2.7; redone for report 80167f, 2.2.8). The hold at the bell (below) only runs where
+// the match's sequencer and its entrance stage are the ones it knows - players' logs (278f37, 80167f) have no
+// "commentary banks:" line from it in any match with ENTRANCES off, and their wrestlers' banks never came. So, offline,
+// in the first 10 s of the match placed last (MatchPlacements: its people placed - after the entrances' stage, on or
+// off), with the hold not finished for this match and a bank still missing: the slots readied and the loader run as
+// the game does as an entrance starts (sub_825FF618, its last arguments - the commentary object, checked to own the
+// loader), every 2 s, 5 times at most; one line per match. Not while an entrance runs (its state object, 0x82EDE664)
+// and not in a Royal Rumble (rules 0x14-0x18: its later entrants come in, and load, during the match).
+// 2.2.7 ran it from the loader itself: the loader isn't called in a match - it ran at the character select instead
+// (the match clock it used counts there too) and was spent there. Now from the world update (frame_rate.cpp), at the
+// top of a frame. Test aids: SVR2011_TEST_BANK_FALLBACK_ONLY=1 - the hold does nothing (as on the players' PCs);
+// SVR2011_TEST_BANK_FALLBACK_OFF=1 - no fallback (as 2.2.6).
+namespace svr2011 {
+void CommBanksFrame(PPCContext& ctx, uint8_t* base) {
+  static const bool fb_off = std::getenv("SVR2011_TEST_BANK_FALLBACK_OFF") != nullptr;
+  if (fb_off) return;
+  uint32_t args[2] = {};
+  {
+    std::lock_guard<std::mutex> lock(g_bank_mutex);
+    const uint32_t placed = MatchPlacements();
+    if (!placed) return;
+    const int64_t now = NowMs();
+    if (placed != g_fb_placements) {  // (a new match - placed three times as it loads: within 5 s, the same one)
+      if (now - g_fb_from > 5000) g_fb_from = now, g_fb_calls = 0, g_fb_logged = false, g_fb_ids.clear();
+      g_fb_placements = placed;
+    }
+    if (g_fb_logged) return;
+    const bool in_match = now - g_fb_from < 10000;
+    std::vector<uint32_t> missing;  // (the match's own wrestlers, as placed: g_fb_wrestlers)
+    for (const auto& [slot, id] : g_fb_missing)
+      if (slot < 6 && (g_fb_wrestlers >> slot & 1)) missing.push_back(id);
+    if (g_fb_calls && (missing.empty() || !in_match)) {  // (the line: done or out of time)
+      g_fb_logged = true;
+      std::string ids, left;
+      for (uint32_t id : g_fb_ids) ids += fmt::format(" {}", id);
+      for (uint32_t id : missing) left += fmt::format(" {}", id);
+      REXLOG_INFO("[svr2011] commentary banks: fallback - readied {}x in the match's first seconds for{}; {} - slots{}",
+                  g_fb_calls, ids, missing.empty() ? std::string("all loaded") : "still missing:" + left, g_banks_table);
+      return;
+    }
+    uint32_t rule = 0, arena = 0;
+    LastMatch(&rule, &arena);
+    const bool told_here = g_bank_told && g_fb_from - g_bank_told_at < 30000;
+    if (!in_match || missing.empty() || told_here || g_fb_calls >= 5 || now - g_fb_last < 2000 ||
+        Rd32(base + 0x82EDE664) || (rule >= 0x14 && rule <= 0x18) || !g_ready_args[0] || !g_last_loader ||
+        Rd32(base + g_ready_args[0] + 20) != g_last_loader || P2POnlineMode())
+      return;
+    args[0] = g_ready_args[0], args[1] = g_ready_args[1], g_fb_last = now, ++g_fb_calls;
+    for (uint32_t id : missing)
+      if (std::find(g_fb_ids.begin(), g_fb_ids.end(), id) == g_fb_ids.end()) g_fb_ids.push_back(id);
+  }
+  PPCContext f = ctx;
+  f.r3.u64 = args[0], f.r4.u64 = args[1];
+  sub_825FF618(f, base);
+}
+}  // namespace svr2011
 
 REX_EXTERN(__imp__sub_825FF618);
 REX_HOOK_RAW(sub_825FF618) {
@@ -3756,7 +4016,7 @@ REX_HOOK_RAW(sub_8286E4C8) {
     ctx.r3.u64 = 0;  // (not done: the entrances' stage stays)
     return;
   }
-  g_bank_told = true;
+  g_bank_told = true, g_bank_told_at = now;
   if (BankLog())
     REXLOG_INFO("[svr2011] commentary banks: test - loader seen {} ms ago, {} missing; entries{}", now - g_banks_seen_at,
                 g_banks_missing.size(), g_banks_table);
@@ -3770,6 +4030,37 @@ REX_HOOK_RAW(sub_8286E4C8) {
     REXLOG_INFO("[svr2011] commentary banks: waited {:.2f} s for{} (slots readied {}x){}", waited / 1000.0, ids,
                 g_ready_calls, left.empty() ? " - all asked for" : " - gave up, still missing:" + left);
 }
+
+// Report 80167f: one line per match as its people are placed (after the entrances' stage, before the bell), whatever
+// the hold and the fallback did - the commentary loader's 9 slots as its last frame left them (i:loaded id/sound
+// object/state, "=id": that person's wrestler, with commentary), who is missing, and whether the bell's hold ran.
+// (A match is placed three times as it loads: once.)
+namespace svr2011 {
+void CommBanksMatchPlaced(uint8_t* base) {
+  std::lock_guard<std::mutex> lock(g_bank_mutex);
+  // (the match's wrestlers as placed - its characters by person, 0x82E3CC50, persons 0-5: the fallback's only ones.
+  // Later the list gains others - a person 3 after the bell in a one on one - whose banks the game doesn't load)
+  uint32_t wrestlers = 0;
+  for (uint32_t i = 0; i < 6; ++i)
+    if (Rd32(base + 0x82E3CC50 + i * 4)) wrestlers |= 1u << i;
+  const int64_t now = NowMs();
+  static int64_t last = 0;
+  if (now - last < 5000) {
+    g_fb_wrestlers |= wrestlers;  // (placed again as it loads: the same match)
+    return;
+  }
+  last = now;
+  g_fb_wrestlers = wrestlers;
+  std::string left;
+  for (const auto& [slot, id] : g_fb_missing)
+    if (slot < 6 && (wrestlers >> slot & 1)) left += fmt::format(" {}", id);
+  const bool told_here = g_bank_told && now - g_bank_told_at < 30000;
+  REXLOG_INFO("[svr2011] commentary banks: match placed - loader {}; slots{}; missing{}; the bell's hold {}",
+              g_banks_seen_at ? fmt::format("seen {} ms ago", now - g_banks_seen_at) : std::string("never seen"),
+              g_banks_table.empty() ? " -" : g_banks_table, left.empty() ? " none" : left,
+              told_here ? "ran" : "didn't run");
+}
+}  // namespace svr2011
 
 // ---- An entrance per attire (manifest attire<N>_entrance=<number>)
 //
@@ -3901,7 +4192,30 @@ struct AttireBlocks {
 
 fs::path AttireBlocksFile() { return g_save_file.empty() ? fs::path() : g_save_file.parent_path() / ".entrances" / "attires.bin"; }
 
+// A Created Superstar (ids 0-49: his save slot): his record in the live save (sub_8257A450: save + 0x13F9C + id *
+// 1724; +34 set: there is one), nullptr for anyone else. +260: his profile (sub_8257BB48), +0x54C: his attires, a
+// byte each (original, 1-3; the same as the .cas's in 56 of 56 saved ones).
+constexpr uint32_t kSavePtr = 0x82E407B4, kCawRecords = 0x13F9C, kCawRecord = 1724, kCawIds = 50;
+constexpr uint32_t kCawName = 34, kCawProfile = 260, kCawAttires = 0x54C;
+uint8_t* CawRecord(uint32_t id) {
+  if (id >= kCawIds || !g_memory) return nullptr;
+  uint8_t* base = g_memory->virtual_membase();
+  const uint32_t save = Rd32(base + kSavePtr);
+  if (!save) return nullptr;
+  uint8_t* r = base + save + kCawRecords + id * kCawRecord;
+  return r[kCawName] ? r : nullptr;
+}
+
+// The slot's key is a superstar's: id * 100 + attire digit * 10 + 2. A Created Superstar alone in a scene - CREATE AN
+// ENTRANCE's editor - has 0 as the last digit (2 in a match); an empty slot is 51200.
+bool SuperstarKey(uint32_t key) { return key % 10 == 2 || (key % 10 == 0 && CawRecord(key / 100)); }
+
+// Whose attires these are. A Created Superstar: his slot and name - another one made in the slot later has none of them.
 std::string AttireWho(uint32_t id) {
+  if (const uint8_t* r = CawRecord(id)) {
+    const char* name = reinterpret_cast<const char*>(r + kCawName);
+    return "caw:" + std::to_string(id) + ":" + std::string(name, strnlen(name, 68));
+  }
   if (const Mod* m = ModOf(id)) return "mod:" + m->folder;
   return "id:" + std::to_string(id);
 }
@@ -4017,7 +4331,7 @@ void AttireEntrances(uint8_t* base, uint32_t mgr) {
   const uint32_t table = Rd32(base + kSlotTable);
   for (uint32_t idx = 0; table && idx < 16; ++idx) {  // (each superstar's own block, as the game copied it: the save's)
     const uint32_t key = Rd32(base + table + kSlotsAt + idx * kSlotSize + kSlotKey);
-    if (key % 10 == 2) {
+    if (SuperstarKey(key)) {
       const uint8_t* s = base + mgr + 36 + idx * 280;
       g_attire_profile_blocks[key / 100].assign(s, s + kAttireBlock);
     }
@@ -4025,7 +4339,7 @@ void AttireEntrances(uint8_t* base, uint32_t mgr) {
   if (g_attire_blocks.blocks.empty()) return;
   for (uint32_t idx = 0; table && idx < 16; ++idx) {
     const uint32_t key = Rd32(base + table + kSlotsAt + idx * kSlotSize + kSlotKey);
-    if (key % 10 != 2) continue;  // (an empty slot: 51200, kind 0)
+    if (!SuperstarKey(key)) continue;
     const Mod* m = ModOf(key / 100);
     if (m && m->temp) continue;  // (a session's mod for this run)
     const uint32_t attire = key / 10 % 10 + 1;
@@ -4051,6 +4365,7 @@ uint8_t* g_attire_watch_base = nullptr;
 std::mutex g_attire_watch_mu;
 
 uint8_t* ProfileEntrance(uint8_t* base, uint32_t id) {
+  if (uint8_t* r = CawRecord(id)) return r + kCawProfile + kEntrance;  // (no roster index: his profile is in his record)
   const uint32_t i = svr2011::RosterIndex(base, id);
   return i < 512 ? base + svr2011::RosterEntry(kProfiles, kProfileSize, i) + kEntrance : nullptr;
 }
@@ -4068,7 +4383,7 @@ void WatchAttireSave(uint8_t* base, uint32_t id, uint32_t attire) {
 namespace svr2011 {
 void AttireSaveWatch() {
   std::lock_guard<std::mutex> lock(g_attire_watch_mu);
-  if (!g_attire_watch.id || !g_attire_watch_base) return;
+  if (!g_attire_watch.attire || !g_attire_watch_base) return;
   if (!CaeAttireChosen(g_attire_watch.id) || CaeAttireChosen(g_attire_watch.id) == 1) {  // (the choice ended)
     g_attire_watch = {};
     return;
@@ -4085,6 +4400,31 @@ void AttireSaveWatch() {
               "attire 1's stays ({})", g_attire_watch.id, g_attire_watch.attire, edit, kept ? "" : " - NOT written",
               BlockText(e + 4));
 }
+
+// The save about to be written (sub_827235D8): a Created Superstar's slot that is empty in it is one the player deleted -
+// its attires' entrances go too, so one made in the slot later, of the same name too, starts without them. An edit or
+// an overwrite leaves the slot filled.
+void ForgetDeletedCaws(const uint8_t* base) {
+  std::lock_guard<std::mutex> lock(g_attire_watch_mu);
+  const uint32_t save = Rd32(base + kSavePtr);
+  if (!save) return;
+  LoadAttireBlocks();
+  std::string gone;
+  for (auto it = g_attire_blocks.blocks.begin(); it != g_attire_blocks.blocks.end();) {
+    unsigned id = 0;
+    if (std::sscanf(it->first.first.c_str(), "caw:%u:", &id) == 1 && id < kCawIds &&
+        !base[save + kCawRecords + id * kCawRecord + kCawName]) {
+      gone += (gone.empty() ? "" : ", ") + it->first.first + " attire " + std::to_string(it->first.second);
+      it = g_attire_blocks.blocks.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (gone.empty()) return;
+  const bool kept = SaveAttireBlocks();
+  REXLOG_INFO("[svr2011] attire entrances: deleted Created Superstar(s) - their attires' entrances removed ({}){}", gone,
+              kept ? "" : " - NOT written");
+}
 }  // namespace svr2011
 REX_EXTERN(__imp__sub_82755FB8);
 REX_HOOK_RAW(sub_82755FB8) {
@@ -4095,11 +4435,11 @@ REX_HOOK_RAW(sub_82755FB8) {
   // so the layer below gives it that attire's own block and SAVE keeps the edit for it; a match ends the choice)
   if (const uint32_t table = Rd32(base + kSlotTable)) {
     const uint32_t at0 = table + kSlotsAt + kSlotKey, key0 = Rd32(base + at0);
-    const bool alone = Rd32(base + table + kSlotsAt + kSlotSize + kSlotKey) % 10 != 2;
-    if (key0 % 10 == 2 && alone) {
+    const bool alone = !SuperstarKey(Rd32(base + table + kSlotsAt + kSlotSize + kSlotKey));
+    if (SuperstarKey(key0) && alone) {
       if (const uint32_t a = svr2011::CaeAttireChosen(key0 / 100); a > 1) {
         if (key0 / 10 % 10 != a - 1) {
-          Wr32(base + at0, key0 / 100 * 100 + (a - 1) * 10 + 2);
+          Wr32(base + at0, key0 / 100 * 100 + (a - 1) * 10 + key0 % 10);
           REXLOG_INFO("[svr2011] cae attire: superstar {} wears attire {} in the editor", key0 / 100, a);
         }
         WatchAttireSave(base, key0 / 100, a);
@@ -4115,7 +4455,7 @@ REX_HOOK_RAW(sub_82755FB8) {
   for (uint32_t idx = 0; idx < 16; ++idx) {
     const uint32_t key = table ? Rd32(base + table + kSlotsAt + idx * kSlotSize + kSlotKey) : 0;
     const uint8_t* s = base + mgr + 36 + idx * 280;
-    if (key % 10 == 2)
+    if (SuperstarKey(key))
       REXLOG_INFO("[svr2011] attire entrances: slot {} key {} (id {} attire {} kind {}): {}", idx, key, key / 100,
                   key / 10 % 10 + 1, key % 10, BlockText(s));
   }
@@ -4409,10 +4749,17 @@ REX_HOOK_RAW(sub_8245E6B8) {
   if (!screen) return;
   g_cae_popup_screen = screen;
   g_cae_popup_at = std::chrono::steady_clock::now().time_since_epoch().count();
-  // (the attire row under it: the superstar's own attires - a mod's, else the game's and DLC pacs', plus attire mods')
-  if (const uint32_t id = g_cae_picked.load(); id && !svr2011::P2POnlineMode()) {
+  // (the attire row under it: the superstar's own attires - a mod's, a Created Superstar's, else the game's and DLC
+  // pacs', plus attire mods'. Report 1f610c: a Created Superstar's were looked for in a pac and only attire 1 showed)
+  if (const uint32_t id = g_cae_picked.load(); id != kNoPick && !svr2011::P2POnlineMode()) {
     const Mod* m = ModOf(id);
-    uint32_t mask = m ? (1u << std::clamp<uint32_t>(m->attires, 1, 4)) - 1 : OwnAttires(id);
+    uint32_t mask = 0;
+    if (const uint8_t* r = m ? nullptr : CawRecord(id)) {
+      for (uint32_t a = 0; a < 4; ++a)
+        if (r[kCawAttires + a]) mask |= 1u << a;
+    } else {
+      mask = m ? (1u << std::clamp<uint32_t>(m->attires, 1, 4)) - 1 : OwnAttires(id);
+    }
     for (uint32_t a = 0; a < 4; ++a)
       if (AttireModOf(id, a)) mask |= 1u << a;
     svr2011::CaeAttirePopup(id, mask | 1);
@@ -4449,7 +4796,7 @@ REX_HOOK_RAW(sub_828714E8) {
     REXLOG_INFO("[svr2011] attire entrances: cae {:08X} built its block (slot 0 key {}: id {} attire {}): {}", cae, key,
                 key / 100, key / 10 % 10 + 1, BlockText(base + out));
   const uint32_t id = key / 100, attire = key / 10 % 10 + 1;
-  if (key % 10 != 2 || attire < 2 || attire > 4 || svr2011::P2POnlineMode()) return;
+  if (!SuperstarKey(key) || attire < 2 || attire > 4 || svr2011::P2POnlineMode()) return;
   const Mod* m = ModOf(id);
   if (m && m->temp) return;
   LoadAttireBlocks();
@@ -5505,11 +5852,15 @@ REX_HOOK_RAW(sub_82736E00) {
   ModSortKeys(base, false);
   ctx.r3.u64 = r3;
 }
+namespace svr2011 {
+void MixedRosterClass(PPCContext& ctx);  // (roster.cpp: with mixed_gender_matches a men-only list keeps everyone)
+}
 REX_EXTERN(__imp__sub_82734560);
 #ifdef SVR2011_ANTHOLOGY
 REX_EXTERN(anth_sub_82734560);
 #endif
 REX_HOOK_RAW(sub_82734560) {
+  svr2011::MixedRosterClass(ctx);
   ModSortKeys(base, true);
   SVR2011_IMP(sub_82734560)(ctx, base);  // (anthology.h)
   const auto r3 = ctx.r3.u64;
@@ -5774,11 +6125,49 @@ REX_HOOK_RAW(sub_82518F38) {
   TraceList("82518F38", screen, Rd32(base + screen + kKind), lr_cc, Rd32(base + screen + kCount));
   if (Rd32(base + screen + kKind) != 1) return;  // (DOWNLOADED SUPERSTAR)
   const uint32_t had = Rd32(base + screen + kCount);
-  uint32_t n = std::min(had, kCap);
-  const auto add = HighModsMissing(base, screen + kIds, n);
-  for (uint32_t id : add)
-    if (n < kCap) Wr32(base + screen + kIds + n * 4, id), ++n;
-  if (n != had) Wr32(base + screen + kCount, n);  // (also a game count past the cap: its own ids 50-321)
+  constexpr uint32_t kTable = 222;  // (the id table's slots: the game's own rows are in it)
+  const uint32_t own = std::min(had, kTable);
+  std::vector<uint32_t> rows;
+  for (uint32_t i = 0; i < own; ++i) rows.push_back(Rd32(base + screen + kIds + i * 4));
+  const auto add = HighModsMissing(base, screen + kIds, own);
+  rows.insert(rows.end(), add.begin(), add.end());
+  // More than the cap (report a2068b: 228 superstar mods, about 238 rows - the 18 newest, big roster's highest ids,
+  // were the ones cut): the screen holds 230 rows at most in arrays of its own, read by code that can't all be
+  // redirected (sub_82519338 among them - report 155f7d), so the oldest mods give way: the DLC's superstars and the
+  // newest installs (manifest.txt's time, else the folder's) keep their rows, in the list's own order.
+  std::vector<std::string> left_out;
+  if (rows.size() > kCap) {
+    std::vector<std::pair<int64_t, uint32_t>> mods;  // (install time, id)
+    for (uint32_t id : rows)
+      if (const Mod* m = ModOf(id)) {
+        std::error_code ec;
+        auto t = fs::last_write_time(m->dir / "manifest.txt", ec);
+        if (ec) t = fs::last_write_time(m->dir, ec);
+        mods.emplace_back(ec ? INT64_MIN : int64_t(t.time_since_epoch().count()), id);
+      }
+    std::sort(mods.begin(), mods.end());  // (oldest first; ties by id)
+    std::vector<uint32_t> out;
+    for (size_t k = 0; k < mods.size() && rows.size() - out.size() > kCap; ++k) out.push_back(mods[k].second);
+    std::vector<uint32_t> kept;
+    for (uint32_t id : rows)
+      if (std::find(out.begin(), out.end(), id) == out.end()) kept.push_back(id);
+    if (kept.size() > kCap) kept.resize(kCap);  // (the game's own rows alone past it: as before)
+    for (uint32_t id : out)
+      if (const Mod* m = ModOf(id)) left_out.push_back(m->name.empty() ? m->folder : m->name);
+    rows = std::move(kept);
+  }
+  const uint32_t n = uint32_t(rows.size());
+  for (uint32_t i = 0; i < n; ++i) Wr32(base + screen + kIds + i * 4, rows[i]);
+  if (n != had) Wr32(base + screen + kCount, n);
+  if (!left_out.empty()) {
+    static std::atomic<int> told_out{0};
+    if (told_out.fetch_add(1) < 6) {
+      std::string names;
+      for (const auto& nm : left_out) names += (names.empty() ? "" : ", ") + nm;
+      REXLOG_WARN("[svr2011] superstar mods: Community Creations' superstar list holds {} - the {} oldest mod(s) left "
+                  "out: {}", kCap, left_out.size(), names);
+    }
+  }
   if (add.empty()) return;
   static std::atomic<int> told{0};
   if (told.fetch_add(1) < 6)
@@ -5953,6 +6342,10 @@ REX_EXTERN(__imp__sub_825B7B40);
 // no check of its own) and a new team (sub_825ACFF8).
 REX_HOOK_RAW(sub_825B7B40) {
   const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
+  if (a == b) {  // (one superstar twice on a side - same_superstar_twice: no team with himself)
+    ctx.r3.u64 = 0;
+    return;
+  }
   if (ModOf(a) || ModOf(b)) {  // (its own code looks ids up in the disc list: a mod's answered here)
     bool ok = UniversePlace(ctx, base, a) != -1 && UniversePlace(ctx, base, b) != -1;
     if (ok) {  // (its team rules, as its own code has them: this answer once skipped them, and after each match
@@ -5997,11 +6390,13 @@ REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the c
   if (ModOf(a) || ModOf(b)) {
     const uint32_t lr = uint32_t(ctx.lr);
     const uint32_t table = lr >= 0x825AD8E0 && lr < 0x825AFA00 ? PairTable(ctx, base) : 0;
-    if (!table) {  // (a caller not known: no pair)
+    if (!table) {  // (a caller not known: no pair - -1, the game's own answer for a pair without a rivalry)
+      // (seen: lr 825CA4C0, the return of sub_825B05E8 - the hub's title rankings, built at its start, ask without a
+      // table of ours to read. Harmless: report 040cba's crashes, 15-30 minutes later in matches, were elsewhere)
       static bool said = false;
       if (!said) {
         said = true;
-        REXLOG_WARN("[svr2011] universe mods: rivalry pair asked from lr {:08X} - none", lr);
+        REXLOG_INFO("[svr2011] universe mods: rivalry pair asked from lr {:08X} - no rivalry (a caller without a table of ours; the game's answer for no pair)", lr);
       }
       ctx.r3.u64 = uint64_t(int64_t(-1));
       return;
@@ -6051,6 +6446,11 @@ constexpr char kModSaveMagic[8] = {'S', 'V', 'R', 'M', 'O', 'D', 'S', 'V'};
 namespace {
 struct ModSave {
   svrfmt::Bytes record, profile, entry;
+  uint32_t own = 0;  // ('OWN ' block, from 2.2.8: the OwnHash of the mod's own profile when the file was written)
+  bool has_own = false;
+  uint32_t own_moves = 0, own_entrance = 0;  // ('OWNP' block, 2.2.8's split: OwnHashMoves / OwnHashEntrance of it)
+  bool has_parts = false;
+  bool take_moves = false, take_entrance = false;  // (read back: the part(s) to take from the mod's new version)
 };
 std::map<uint32_t, svrfmt::Bytes> g_stub_record, g_stub_entry;  // slot -> as the game loaded it, before any mod
 std::map<uint32_t, svrfmt::Bytes> g_saved_entry;                // slot -> the .dat's 40-byte entry, to put back
@@ -6082,6 +6482,9 @@ svrfmt::Bytes ModSaveFile(const Mod& m, const ModSave& s) {
   for (const auto& [tag, data] : {std::pair<uint32_t, const svrfmt::Bytes*>{0x52454320, &s.record},
                                   {0x50524F20, &s.profile}, {0x45343020, &s.entry}})
     if (!data->empty()) Put32(blocks, tag), Put32(blocks, uint32_t(data->size())), blocks.insert(blocks.end(), data->begin(), data->end());
+  if (s.has_own) Put32(blocks, 0x4F574E20), Put32(blocks, 4), Put32(blocks, s.own);  // ('OWN ': older games skip it)
+  if (s.has_parts)  // ('OWNP': 2.2.7.1 and older skip it)
+    Put32(blocks, 0x4F574E50), Put32(blocks, 8), Put32(blocks, s.own_moves), Put32(blocks, s.own_entrance);
   svrfmt::Bytes o(kModSaveMagic, kModSaveMagic + 8);
   Put32(o, 1);
   PutStr(o, m.folder);
@@ -6117,13 +6520,6 @@ bool ReadModSave(const Mod& m, ModSave& s) {
   }
   // Test aid SVR2011_TEST_MOD_SAVE_ANY=1: a .dat made by hand (no fingerprint of the mod's own) is taken.
   static const bool any = std::getenv("SVR2011_TEST_MOD_SAVE_ANY") != nullptr;
-  if (!SameVersion(m, fingerprint) && any) {
-    REXLOG_INFO("[svr2011] per-mod saves: test - {}.dat taken whatever its fingerprint (SVR2011_TEST_MOD_SAVE_ANY)", m.folder);
-  } else if (!SameVersion(m, fingerprint)) {
-    REXLOG_INFO("[svr2011] per-mod saves: {}.dat was made for another version of the mod - its defaults instead",
-                m.folder);
-    return false;
-  }
   while (at + 8 <= d.size()) {
     const uint32_t tag = Rd32(d.data() + at), n = Rd32(d.data() + at + 4);
     if (at + 8 + n > d.size()) break;
@@ -6131,7 +6527,34 @@ bool ReadModSave(const Mod& m, ModSave& s) {
     if (tag == 0x52454320 && n == kRecordSize) s.record = b;
     else if (tag == 0x50524F20 && n == kProfileSize) s.profile = b;
     else if (tag == 0x45343020 && n == kEntry40Size) s.entry = b;
+    else if (tag == 0x4F574E20 && n == 4) s.own = Rd32(b.data()), s.has_own = true;
+    else if (tag == 0x4F574E50 && n == 8) s.own_moves = Rd32(b.data()), s.own_entrance = Rd32(b.data() + 4), s.has_parts = true;
     at += 8 + n;
+  }
+  // (another version of the mod: as CheckSavedProfiles - a profile never edited (own= matches) takes the mod's new
+  // defaults; one the player edited, or a file from before 2.2.8, is kept)
+  if (!SameVersion(m, fingerprint) && any) {
+    REXLOG_INFO("[svr2011] per-mod saves: test - {}.dat taken whatever its fingerprint (SVR2011_TEST_MOD_SAVE_ANY)", m.folder);
+  } else if (!SameVersion(m, fingerprint)) {
+    static const bool old_rule = std::getenv("SVR2011_TEST_SLOT_OLD_RULE") != nullptr;
+    const bool whole = s.profile.size() == kProfileSize;
+    const bool moves_unedited = whole && s.has_parts && OwnHashMoves(s.profile.data()) == s.own_moves;
+    const bool entrance_unedited = whole && s.has_parts && OwnHashEntrance(s.profile.data()) == s.own_entrance;
+    if (old_rule || (s.has_parts ? moves_unedited && entrance_unedited
+                                 : s.has_own && whole && OwnHash(s.profile.data()) == s.own)) {
+      REXLOG_INFO("[svr2011] per-mod saves: {}.dat was made for another version of the mod and never edited - its "
+                  "new defaults instead", m.folder);
+      return false;
+    }
+    if (s.has_parts && moves_unedited != entrance_unedited) {  // (2.2.8's split: the unedited part takes the update)
+      s.take_moves = moves_unedited, s.take_entrance = entrance_unedited;
+      REXLOG_INFO("[svr2011] per-mod saves: {}.dat was made for another version of the mod - the {} the player didn't "
+                  "edit take the update, the player's {} kept", m.folder, moves_unedited ? "moves" : "entrance",
+                  moves_unedited ? "entrance" : "moves");
+    } else {
+      REXLOG_INFO("[svr2011] per-mod saves: {}.dat was made for another version of the mod - the player's profile kept",
+                  m.folder);
+    }
   }
   g_mod_save_written[m.folder] = std::move(d);
   return !s.record.empty() && !s.profile.empty();
@@ -6207,6 +6630,7 @@ void StartModSaves() {
     if (!ReadModSave(m, s)) continue;
     Kept& k = KeptFor(m.slot);
     k.record = s.record, k.profile = s.profile;
+    k.take_moves = s.take_moves, k.take_entrance = s.take_entrance;
     // (the file's record names the id the mod had when it was saved: its id of this run - slots move with big_roster)
     if (k.record.size() >= kRecordSize)
       for (uint32_t off : {kOwnId, kOwnId2, kSamePerson}) k.record[off] = uint8_t(m.slot >> 8), k.record[off + 1] = uint8_t(m.slot);
@@ -6519,6 +6943,10 @@ void PerModSavesForSave(uint8_t* base, bool saving) {
       if (std::strncmp(reinterpret_cast<const char*>(sr + kFullName), m.name.c_str(), kNameLen - 1)) continue;
       ModSave s{svrfmt::Bytes(sr, sr + kRecordSize), svrfmt::Bytes(sp, sp + kProfileSize),
                 svrfmt::Bytes(se, se + kEntry40Size)};
+      if (std::vector<uint8_t> own(kProfileSize); OwnProfile(base, m, own.data())) {
+        s.own = OwnHash(own.data()), s.has_own = true;
+        s.own_moves = OwnHashMoves(own.data()), s.own_entrance = OwnHashEntrance(own.data()), s.has_parts = true;
+      }
       WriteModSave(m, s);
       {
         std::lock_guard lock(g_entry_mutex);
@@ -6749,6 +7177,12 @@ std::string SuperstarModLoading(uint32_t id) {
 uint32_t SuperstarModBase(uint32_t id) {
   const Mod* m = ModOf(id);
   return m ? m->base : 0;
+}
+bool SuperstarModMediaOf(uint32_t id, SuperstarModMedia* out) {
+  const Mod* m = ModOf(id);
+  if (!m || !out) return false;
+  out->song = m->song, out->movie = m->movie, out->theme_file = m->theme_file, out->movie_file = m->movie_file;
+  return true;
 }
 uint32_t SuperstarModIdOf(const std::string& folder) {
   for (const auto& m : g_mods)

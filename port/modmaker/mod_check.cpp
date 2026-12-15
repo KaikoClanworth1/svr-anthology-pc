@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include "svrfmt/arena.h"
+#include "svrfmt/arena_stage.h"
 #include "svrfmt/cache_limits.h"
 #include "tool_run.h"
 #include "svrfmt/pac.h"
@@ -607,12 +608,29 @@ void CheckSuperstar(const fs::path& dir, std::vector<Problem>& p) {
   auto entrance_check = [&](const std::string& key, const std::string& whose) {
     long n = 0;
     if (!IsInt(Trim(m.Get(key)), 1, 65535, &n) || n < 100 || !EntrancesReady()) return;
-    for (const auto& e : Entrances())
+    for (const auto& e : PackEntrances(dir / "moves"))
       if (e.number == n) return;
-    if (Exists(dir / "moves" / "pack.txt")) return;  // (its own pack may add it)
+    for (const auto& e : Entrances()) {
+      if (e.number != n) continue;
+      if (!e.pack.empty())  // (report 4b2c9d: it plays here, not where only this mod is)
+        p.push_back(Warning("The entrance of " + whose + " (" + std::to_string(n) + ") isn't in this mod: it comes from " + e.whose +
+                            ". It plays only while that mod is installed too - share both, or open this mod on the "
+                            "Superstar page and press Put it in this mod.").Note());
+      return;
+    }
     p.push_back(Warning(whose + " has no entrance installed: in the game " + who + " walks out with the fighting style's.")
                     .With("Leave it (the style's entrance)", Set(dir, key, "")).With(kOpen, OpenIt(dir)));
   };
+  if (long n = 0; IsInt(Trim(m.Get("victory")), 6000, 7999, &n)) {
+    auto has = [n](const std::vector<EntranceInfo>& list) {
+      return std::find_if(list.begin(), list.end(), [n](const EntranceInfo& e) { return e.number == n; });
+    };
+    const std::vector<EntranceInfo> own = PackEntrances(dir / "moves");
+    if (const auto it = has(Victories()); has(own) == own.end() && it != Victories().end() && !it->pack.empty())
+      p.push_back(Warning(who + "'s victory scene (" + std::to_string(n) + ") isn't in this mod: it comes from " + it->whose +
+                          ". It plays only while that mod is installed too - share both, or open this mod on the "
+                          "Superstar page and press Put it in this mod.").Note());
+  }
   entrance_check("entrance", who);
   for (int a = 1; a <= 4; ++a) {
     const std::string k = "attire" + std::to_string(a);
@@ -877,6 +895,28 @@ void CheckArena(const fs::path& dir, std::vector<Problem>& p) {
   const Manifest m = ReadManifest(dir);
   if (m.found) ManifestBasics(dir, m, "arena", p), TrailingSpaces(dir, m, p);
   CheckArenaPac(dir, dir / "arena.pac", p);
+  {  // (the entrance stage, 12 Dec: the game walks a stage at the floor or 18.1 up - svrfmt/arena_stage.h, ArenaStageKey)
+    Bytes b;
+    Epac e;
+    Arena a;
+    if (ReadFile(PathStr(dir / "arena.pac"), b) && b.size() >= 0x800 && !std::memcmp(b.data(), "EPAC", 4) && EpacRead(b, e) &&
+        a.LoadData(b)) {
+      std::string warn;
+      const std::string model = ArenaStageKey(a, warn);  // ("" nothing along the aisle: nothing to say)
+      const std::string key = Trim(m.Get("stage"));
+      // what the game walks: stage=, else the collision, else the base arena's (flat only for the Royal Rumble's)
+      const int from = StageRaisedFromCollision(e);
+      const bool walked_raised = key == "flat" ? false : key == "raised" ? true : from >= 0 ? from == 1
+                                                                                            : Trim(m.Get("base")) != "arena_RR";
+      if (!warn.empty())
+        p.push_back(Warning(warn).With(kOpen, OpenIt(dir)));
+      else if (!model.empty() && (model == "raised") != walked_raised)
+        p.push_back(Warning(std::string("The arena's entrance stage is ") + (model == "raised" ? "raised" : "at the floor") +
+                            ", but the game walks it as " + (walked_raised ? "raised" : "flat") + ": superstars " +
+                            (walked_raised ? "float about 18 up" : "sink into it") + " on their way to the ring.")
+                        .With("Fix it", Set(dir, "stage", model), "fixed (stage=" + model + ")"));
+    }
+  }
   {  // (the match lighting: svrfmt/wwe13.h DarkLightSets)
     Bytes b;
     Epac e;
@@ -1020,6 +1060,38 @@ void CheckShow(const fs::path& dir, std::vector<Problem>& p) {
       p.push_back(Warning("Its loading picture \"" + named + "\" is missing: the game shows the usual loading screen.").With(kOpen, OpenIt(dir)));
     }
   }
+}
+
+// A cutscene mod (src/cutscene_mods.cpp): each scenes.txt line's script and tracks, as the game takes them.
+void CheckCutscenes(const fs::path& dir, std::vector<Problem>& p) {
+  Bytes t;
+  if (!ReadFile(PathStr(dir / "scenes.txt"), t)) {
+    p.push_back(Error("It has no scenes.txt: the game finds no scenes in it.").With(kOpen, OpenIt(dir)));
+    return;
+  }
+  const std::string s(t.begin(), t.end());
+  int scenes = 0, bad = 0;
+  std::string first;
+  for (size_t at = 0; at < s.size();) {
+    size_t e = s.find('\n', at);
+    if (e == std::string::npos) e = s.size();
+    const std::string l = s.substr(at, e - at);
+    at = e + 1;
+    if (l.rfind("scene\t", 0) != 0) continue;
+    ++scenes;
+    std::vector<std::string> f(1);
+    for (char c : l)
+      if (c == '\t') f.emplace_back();
+      else if (c != '\r') f.back() += c;
+    Bytes a, b;
+    const bool ok = f.size() >= 10 && ReadFile(PathStr(dir / fs::u8path(f[3])), a) && a.size() > 0x80 && !std::memcmp(a.data(), "0FOP", 4) &&
+                    ReadFile(PathStr(dir / fs::u8path(f[4])), b) && b.size() > 0x114 && !std::memcmp(b.data(), "YMKs", 4) && b.size() <= 3200000;
+    if (!ok && !bad++) first = f.size() >= 10 ? f[8] : "a line of scenes.txt";
+  }
+  if (!scenes) p.push_back(Error("Its scenes.txt lists no scenes.").With(kOpen, OpenIt(dir)));
+  else if (bad)
+    p.push_back(Warning(std::to_string(bad) + " of its " + std::to_string(scenes) + " scenes can't be used (" + first +
+                        "): a file is missing or damaged. The game leaves them out.").With(kOpen, OpenIt(dir)));
 }
 
 // A staff mod (the referee / ring announcer an arena brings - svrfmt/staff_limits.h): a role the game serves and a
@@ -1221,6 +1293,7 @@ std::string KindOfType(const std::string& type) {
   if (t == "cawpart") return "CawParts";
   if (t == "staff") return "Staff";
   if (t == "show") return "Shows";
+  if (t == "cutscene") return "Cutscenes";
   return "";
 }
 
@@ -1240,6 +1313,7 @@ std::vector<Problem> CheckModFolder(const std::string& kind, const fs::path& dir
   else if (kind == "Titles") CheckTitle(dir, p);
   else if (kind == "Staff") CheckStaff(dir, p);
   else if (kind == "Shows") CheckShow(dir, p);
+  else if (kind == "Cutscenes") CheckCutscenes(dir, p);
   if (Exists(dir / "disabled"))
     p.push_back(Problem{false, "It's switched off: the game doesn't load it.", ""}.With("Switch it on", [dir] {
       std::error_code ec;

@@ -69,14 +69,22 @@ static void DrawNotice(ImGuiIO& io) {
   ImGui::End();
 }
 
-// "Preparing graphics": the native renderer building the known pipelines
+// "Compiling shaders" (the user's words for it, 15 Dec 2026; was "Preparing graphics"): the native renderer building the known pipelines
 // ahead, at the bottom right while in the menus (hidden in matches, where it
 // waits).
 static void DrawPipelineProgress(ImGuiIO& io) {
 #ifndef SVR2011_D3D_TRACE
   uint32_t done = 0, total = 0;
   bool paused = false;
-  if (!native::PreparingPipelines(&done, &total, &paused) || paused || !total) return;
+  // (not for a build that is over in a moment - 0.2 s with a warm driver cache: it only flashed)
+  static std::chrono::steady_clock::time_point since;
+  if (!native::PreparingPipelines(&done, &total, &paused) || !total) {
+    since = {};
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (since == std::chrono::steady_clock::time_point{}) since = now;
+  if (paused || now - since < std::chrono::milliseconds(700)) return;
   const float pad = 16.0f;
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - pad, io.DisplaySize.y - pad), ImGuiCond_Always,
                           ImVec2(1.0f, 1.0f));
@@ -86,7 +94,7 @@ static void DrawPipelineProgress(ImGuiIO& io) {
                                  ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
   if (ImGui::Begin("##svr2011_pipelines", nullptr, flags)) {
     ImGui::SetWindowFontScale(1.2f);
-    ImGui::TextUnformatted("Preparing graphics");
+    ImGui::TextUnformatted("Compiling shaders");
     char label[32];
     std::snprintf(label, sizeof(label), "%u / %u", done, total);
     ImGui::ProgressBar(float(done) / float(total), ImVec2(240.0f, 0.0f), label);
@@ -232,9 +240,20 @@ void FpsOverlay::OnDraw(ImGuiIO& io) {
     const ImVec4 colour = t.fps >= cap * 0.97   ? ImVec4(0.45f, 1.0f, 0.45f, 1.0f)
                           : t.fps >= cap * 0.75 ? ImVec4(1.0f, 0.85f, 0.3f, 1.0f)
                                                 : ImVec4(1.0f, 0.4f, 0.4f, 1.0f);
-    ImGui::TextColored(colour, "FPS %.0f", t.fps);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%.1f ms  1%% low %.0f", t.frame_ms, t.low_1pct_fps);
+#ifndef SVR2011_D3D_TRACE
+    // In-between frames on (native_frame_interp): the counter shows what is SHOWN - the frames a second on screen
+    // and the time between two of them - with the game's own frames beside it (the colour still follows those).
+    if (const float shown = native::InBetweenShownFps(); shown > 0.0f) {
+      ImGui::TextColored(colour, "FPS %.0f", shown);
+      ImGui::SameLine();
+      ImGui::TextDisabled("%.1f ms  (game %.0f, 1%% low %.0f)", 1000.0f / shown, t.fps, t.low_1pct_fps);
+    } else
+#endif
+    {
+      ImGui::TextColored(colour, "FPS %.0f", t.fps);
+      ImGui::SameLine();
+      ImGui::TextDisabled("%.1f ms  1%% low %.0f", t.frame_ms, t.low_1pct_fps);
+    }
 #ifndef SVR2011_D3D_TRACE  // the census build has no native renderer
     ImGui::SameLine();
     ImGui::TextDisabled("|  %s", native::RendererLabel().c_str());

@@ -643,6 +643,7 @@ REX_EXTERN(__imp__sub_8269D768);
 REX_HOOK_RAW(sub_8269D768) {
   svr2011::PerfHintThread();  // (android_perf.h: the world update's thread in the phone's hint session)
   if (!g_kernel) g_kernel = REX_KERNEL_STATE();  // (for the stuck-update thread dump)
+  svr2011::CommBanksFrame(ctx, base);  // (a match's missing commentary banks asked for again: superstar_mods.h)
   // Test aid: SVR2011_TEST_GUEST_FAULT=<seconds> - that long after the first world update, one write to guest
   // address 0 (unmapped: a fault no handler takes) - proves guest_faults.cpp: one log line with the place, then a
   // crash report and the game closes (Android: no endless retry).
@@ -1907,6 +1908,15 @@ uint32_t RefereeOf(uint8_t* base) {
       if (Rd32(base + c + 2624) == 1) return c;
   return 0;
 }
+
+// A player referees (YOU REFEREE: special_referee.cpp): each number of the count is his own A. What stands in for a CPU
+// referee's lost press - the guard below and sub_822EB8D8's - is off then: it counted 2 and 3 for him after his first A
+// (Fold, 15 Dec). Without his A the game starts the count again.
+bool PlayerReferees(uint8_t* base) {
+  if (!svr2011::SpecialRefereeMatch()) return false;
+  const uint32_t ref = RefereeOf(base);
+  return ref && Rd32(base + ref + 1152) < svr2011::kMaxPlayers;
+}
 }  // namespace
 
 REX_EXTERN(__imp__sub_822446E0);
@@ -1915,6 +1925,32 @@ REX_HOOK_RAW(sub_822446E0) {
   const uint32_t pinner = Rd32(base + kChars + Rd32(base + judge + 112) * 4);
   const uint32_t ref = RefereeOf(base);
   const uint32_t frame = Rd32(base + kMatchFrames);
+  // The pin judge reads the pinner's opponent (+96) with no null check (sub_821BD388(+96)): 0 there crashed it in a
+  // Special Guest Referee match (rule 0x53, 11 Nov). With none, the nearest wrestler of another team (role +2624 0,
+  // +1800) is his opponent; with no such wrestler the pin is off (+516 0) and the judge isn't run this update.
+  if (pinner && !Rd32(base + pinner + 96)) {
+    uint32_t nearest = 0;
+    float best = 1e9f;
+    const auto f32 = [&](uint32_t a) { const uint32_t v = Rd32(base + a); float x; std::memcpy(&x, &v, 4); return x; };
+    for (uint32_t i = 0; i < 6; ++i) {
+      const uint32_t ch = Rd32(base + kChars + i * 4);
+      if (!ch || ch == pinner || ch < 0x40000000u || (ch & 3) || Rd32(base + ch + 2624) != 0 ||
+          Rd32(base + ch + 1800) == Rd32(base + pinner + 1800))
+        continue;
+      const float dx = f32(ch + 288) - f32(pinner + 288), dz = f32(ch + 296) - f32(pinner + 296), d = dx * dx + dz * dz;
+      if (d < best) best = d, nearest = ch;
+    }
+    static int told = 0;
+    if (told++ < 5)
+      REXLOG_WARN("frame rate: the pin judge's pinner (person {}) has no opponent (+96 0) - {}", Rd32(base + judge + 112),
+                  nearest ? "his opponent is now the nearest wrestler of another team" : "no wrestler of another team: the pin is off");
+    if (!nearest) {
+      Wr32(base + pinner + 516, 0);
+      ctx.r3.u64 = 0;
+      return;
+    }
+    Wr32(base + pinner + 96, nearest);
+  }
   const bool pin_on = pinner && Rd32(base + pinner + 516) == 2;
   const bool counting = ref && (Rd32(base + ref + 212) & 0x7FFF) == 190;
   g_pin_counting = pin_on && counting;
@@ -1964,7 +2000,9 @@ REX_HOOK_RAW(sub_822446E0) {
   const int32_t count = int32_t(Rd32(base + judge + 100));
   const uint32_t pinned = pinner ? Rd32(base + pinner + 96) : 0;
   const uint32_t motions = pinner && pinned ? (Rd32(base + pinner + 212) << 16) ^ Rd32(base + pinned + 212) : 0;
-  if (g_pin.held && g_pin.judge == judge && pin_on && motions == g_pin.motions && !counting) {
+  if (PlayerReferees(base)) {
+    g_pin = PinGuard{};
+  } else if (g_pin.held && g_pin.judge == judge && pin_on && motions == g_pin.motions && !counting) {
     // (held, and the referee's count motion ended with the pin still on in the same motions: the lost step at the
     // 3 - the 3 now, or he'd count again)
     g_pin.broken = true;
@@ -2095,7 +2133,7 @@ REX_HOOK_RAW(sub_822EB8D8) {
   bool pressed = false;
   uint32_t word = 0;
   if (!off && gate && judge && y0 == 1 && (Rd32(base + ch + 212) & 0x7FFF) == 190 && f0 >= kPressFrame &&
-      Rd32(base + judge + 92) == 1) {
+      Rd32(base + judge + 92) == 1 && !PlayerReferees(base)) {
     const uint32_t pinner = Rd32(base + kChars + Rd32(base + judge + 112) * 4);
     if (pinner && Rd32(base + pinner + 516) == 2) {
       word = Rd32(base + gate + 72);
@@ -2167,3 +2205,5 @@ REX_HOOK_RAW(sub_82167458) {
                 "{:08X} {:08X} - queued {}", k, lr, frame, extra ? ", extra update" : "", clock, a[0], a[1], a[2], a[3],
                 a[4], w ? G32(base, w + 160) : 0);
 }
+
+uint32_t svr2011::WorldFrame() { return g_job_frame.load(); }

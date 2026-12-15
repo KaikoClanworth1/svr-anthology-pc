@@ -68,6 +68,15 @@ struct SuperstarModEntrance {
 std::vector<SuperstarModEntrance> SuperstarModEntrances();
 // A mod's folder in Mods/Superstars ("" for no mod).
 std::string SuperstarModFolder(uint32_t id);
+// A mod's entrance media on this PC (online_entrance_media.cpp, suggestion 3a7e5a): its theme's USER PLAYLIST name
+// here ("" none - a name can differ between PCs: "<name> [<folder>]" where the player has a song of that name), its
+// user movie id here (0 none - ids are each PC's own), and the files they came from. False for no mod.
+struct SuperstarModMedia {
+  std::string song;
+  int movie = 0;
+  std::filesystem::path theme_file, movie_file;
+};
+bool SuperstarModMediaOf(uint32_t id, SuperstarModMedia* out);
 // A mod's loading picture file (manifest loading=, else its load.dds; "" for none).
 std::string SuperstarModLoading(uint32_t id);
 // Before a match's people are built (sub_828BC5E8): a slot that changed hands at a save load and holds the old
@@ -92,6 +101,8 @@ bool CaePopupRecent(uint32_t* screen, double secs);
 // Once a pad read (frame_rate.cpp): CREATE AN ENTRANCE's save of attire 2-4 caught in the profile and moved to
 // attires.bin (per-attire entrances), the profile keeping attire 1's entrance.
 void AttireSaveWatch();
+// The save about to be written: the entrances per attire of Created Superstars no longer in it are removed.
+void ForgetDeletedCaws(const uint8_t* base);
 // Test aid SVR2011_TEST_CAE_SPRITES=<file>: the EASY / ADVANCED popup's sprite groups written once (frame_rate.cpp).
 void CaePopupSpriteDump(uint8_t* base);
 // Once a pad read (frame_rate.cpp): while CREATE AN ENTRANCE's popup is up, it is drawn as the game's 3-row popup
@@ -108,5 +119,12 @@ void CaeMenuLoads();
 
 // The installed staff mods of a role ("referee" / "ring_announcer"): (folder, name), as loaded at start.
 std::vector<std::pair<std::string, std::string>> StaffModsOf(const std::string& role);
+
+// A match's people placed (match_types.cpp, sub_822AD738): one line - the commentary banks wanted / loaded, the bell's
+// hold (report 80167f).
+void CommBanksMatchPlaced(uint8_t* base);
+// The world update's top (frame_rate.cpp, game thread): in a match's first 10 s, commentary banks still missing are
+// asked for again (offline, not in an entrance or a Royal Rumble) - superstar_mods.cpp.
+void CommBanksFrame(PPCContext& ctx, uint8_t* base);
 
 }  // namespace svr2011

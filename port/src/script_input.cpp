@@ -25,13 +25,22 @@
 #include "touch_controls.h"
 
 namespace svr2011 {
+namespace {
+void (*g_script_shot)(const char*) = nullptr;
+}  // namespace
+void SetScriptShotHandler(void (*handler)(const char* name)) { g_script_shot = handler; }
 
 namespace {
 
 constexpr auto kDevice = static_cast<rex::input::DeviceId>(0x53435254);  // 'SCRT'
 // Test aid: "connect" - a second, idle pad connects now (a controller nobody holds, joining late).
 constexpr auto kExtraDevice = static_cast<rex::input::DeviceId>(0x53435255);
-std::atomic<bool> g_extra_pad{false};
+std::atomic<uint32_t> g_unplugged{0};  // ("unplug <n>": bit n - 1)
+std::atomic<uint32_t> g_extra_pads{0};  // (each "connect" one more)
+bool IsExtra(rex::input::DeviceId id) {
+  const uint32_t n = uint32_t(id) - uint32_t(kExtraDevice);
+  return n < g_extra_pads.load() && !(g_unplugged.load() >> n & 1);
+}
 constexpr auto kPollInterval = std::chrono::milliseconds(100);
 
 uint16_t ParseButtons(const std::string& spec) {
@@ -147,9 +156,10 @@ void ScriptInputDriver::EnumerateDevices(std::vector<rex::input::DeviceInfo>& ou
   static const bool as_keyboard = std::getenv("SVR2011_TEST_SCRIPT_AS_KEYBOARD") != nullptr;
   if (as_keyboard) info.name = "Keyboard and Mouse", info.synthetic = true;
   out.push_back(info);
-  if (g_extra_pad.load()) {
+  for (uint32_t i = 0; i < g_extra_pads.load(); ++i) {
+    if (g_unplugged.load() >> i & 1) continue;
     rex::input::DeviceInfo extra;
-    extra.id = kExtraDevice;
+    extra.id = static_cast<rex::input::DeviceId>(uint32_t(kExtraDevice) + i);
     extra.name = "Test Pad";
     out.push_back(extra);
   }
@@ -195,8 +205,21 @@ void ScriptInputDriver::ParseLine(const std::string& line) {
         static_cast<uint8_t>(std::clamp(v, 0, 255));
     queue_.push_back(step);
   } else if (verb == "connect") {  // (test aid: an idle pad connects - applied as the line is read)
-    g_extra_pad = true;
+    g_extra_pads = std::min(g_extra_pads.load() + 1, 3u);
     REXLOG_INFO("script input: connect - an idle Test Pad connects");
+  } else if (verb == "pad" || verb == "unplug") {  // (test aids: the n-th Test Pad presses buttons / is unplugged)
+    uint32_t n = 0;
+    std::string buttons;
+    in >> n >> buttons;
+    if (n < 1 || n > 3) return;
+    if (verb == "pad") step.pad = n, step.buttons = ParseButtons(buttons), step.ms = 150;
+    else step.unplug = n, step.ms = 100;
+    queue_.push_back(step);
+    if (verb == "pad") {
+      Step release;
+      release.ms = 150;
+      queue_.push_back(release);
+    }
   } else if (verb == "padtype") {  // (test aid: pad_types.h - applied as the line is read)
     int player = 0;
     std::string type;
@@ -204,6 +227,12 @@ void ScriptInputDriver::ParseLine(const std::string& line) {
     if (player >= 1) svr2011::SetTestPadType(uint32_t(player - 1), type);
   } else if (verb == "wait") {
     in >> step.ms;
+    queue_.push_back(step);
+  } else if (verb == "shot") {  // (test aid: SetScriptShotHandler)
+    std::string name;
+    in >> name;
+    step.shot = name.empty() ? std::string("script") : name;
+    step.ms = 300;
     queue_.push_back(step);
   } else if (verb == "sdcopy" || verb == "sdpaste") {  // (story_designer.h: Ctrl+C / Ctrl+V on its lists)
     step.sd = verb == "sdcopy" ? 1 : 2;
@@ -403,7 +432,12 @@ ScriptInputDriver::Step ScriptInputDriver::CurrentStep() {
       }
       continue;
     }
+    if (current_.unplug) {
+      g_unplugged |= 1u << (current_.unplug - 1);
+      REXLOG_INFO("script input: Test Pad {} unplugged", current_.unplug);
+    }
     if (current_.sd) StoryListKey(current_.sd == 2);
+    if (!current_.shot.empty() && g_script_shot) g_script_shot(current_.shot.c_str());
     if (current_.paste) PasteForTest(current_.text);
     else if (current_.copy) CopyForTest();
     else if (!current_.text.empty()) TypeText(current_.text);
@@ -586,8 +620,13 @@ void ScriptStickOverride(bool on, int16_t x, int16_t y) {
 }
 
 X_RESULT ScriptInputDriver::GetDeviceState(rex::input::DeviceId id, X_INPUT_STATE* out_state) {
-  if (id == kExtraDevice && g_extra_pad.load()) {  // (the idle Test Pad: nothing pressed)
-    if (out_state) std::memset(out_state, 0, sizeof(*out_state));
+  if (IsExtra(id)) {  // (a Test Pad: nothing pressed but by its own "pad" steps)
+    const Step s = CurrentStep();
+    if (out_state) {
+      std::memset(out_state, 0, sizeof(*out_state));
+      out_state->packet_number = ++packet_;
+      if (s.pad == uint32_t(id) - uint32_t(kExtraDevice) + 1) out_state->gamepad.buttons = s.buttons;
+    }
     return X_ERROR_SUCCESS;
   }
   if (id != kDevice) {
@@ -597,7 +636,7 @@ X_RESULT ScriptInputDriver::GetDeviceState(rex::input::DeviceId id, X_INPUT_STAT
   if (out_state) {
     std::memset(out_state, 0, sizeof(*out_state));
     out_state->packet_number = ++packet_;
-    out_state->gamepad.buttons = s.buttons;
+    out_state->gamepad.buttons = s.pad ? uint16_t(0) : s.buttons;
     out_state->gamepad.left_trigger = s.left_trigger;
     out_state->gamepad.right_trigger = s.right_trigger;
     out_state->gamepad.thumb_lx = s.lx;
@@ -614,7 +653,7 @@ X_RESULT ScriptInputDriver::GetDeviceState(rex::input::DeviceId id, X_INPUT_STAT
 
 X_RESULT ScriptInputDriver::GetDeviceCapabilities(rex::input::DeviceId id, uint32_t,
                                                   X_INPUT_CAPABILITIES* out_caps) {
-  if (id != kDevice && !(id == kExtraDevice && g_extra_pad.load())) {
+  if (id != kDevice && !IsExtra(id)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   if (out_caps) {

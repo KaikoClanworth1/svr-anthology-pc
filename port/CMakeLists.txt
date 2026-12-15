@@ -41,12 +41,14 @@ set(SVR2011_SOURCES
     src/online_cpu.cpp
     src/online_cas.cpp
     src/online_mods.cpp
+    src/online_entrance_media.cpp
     src/mod_transfer.cpp
     src/online_chat.cpp
     src/online_overlay.cpp
     src/leaderboards.cpp
     src/menu_hooks.cpp
     src/perf_hooks.cpp
+    src/caller_nv.cpp
     src/saves.cpp
     src/dlc.cpp
     src/caw_logos.cpp
@@ -91,6 +93,7 @@ set(SVR2011_SOURCES
     src/cpu_ai_trace.cpp
     src/cpu_smart.cpp
     src/crowd_fight.cpp
+    src/special_referee.cpp
     src/fast_loads.cpp
     src/fast_start.cpp
     src/players.cpp
@@ -110,6 +113,7 @@ set(SVR2011_SOURCES
     src/universe_log.cpp
     src/extra_universe.cpp
     src/universe_edit.cpp
+    src/universe_watch.cpp
     src/crowd_signs.cpp
     src/media_mods.cpp
     src/vs_styles.cpp
@@ -120,11 +124,13 @@ set(SVR2011_SOURCES
     modmaker/svrfmt/jboy.cpp
     modmaker/svrfmt/mod_travel.cpp
     modmaker/svrfmt/arena_vis.cpp
+    modmaker/svrfmt/arena_stage.cpp
     src/crowd_off.cpp
     src/frame_rate.cpp
     src/roster.cpp
     src/story_designer.cpp
     src/story_mods.cpp
+    src/cutscene_mods.cpp
     src/title_belts.cpp
     src/text_guard.cpp
     src/menu_touch.cpp
@@ -319,6 +325,73 @@ if(SVR2011_DEBUG_SUITE)
 endif()
 
 rexglue_setup_target(svr2011 GPU_PLUGINS xenos)
+# Whole-program optimisation (30 Nov perf look): the recompiled game is ~400 files of small functions that call each
+# other across files (per-thread lookups of four lines, register save helpers, small vector maths); without it none
+# of them inline. ThinLTO over the game's recompiled code and the port's own code only - the SDK's libraries stay as
+# they are (their output folder is shared between work trees). SVR2011_LTO_JOBS: link-time compile threads.
+# SVR2011_PGO_GEN=<folder>: an instrumented build writing profiles there; SVR2011_PGO_USE=<file.profdata>: built
+# with that profile (llvm-profdata merge).
+option(SVR2011_LTO "ThinLTO over the recompiled game code and the port's code" OFF)
+set(SVR2011_LTO_JOBS "4" CACHE STRING "ThinLTO link threads")
+set(SVR2011_PGO_GEN "" CACHE STRING "Instrumented build: folder the profiles are written to")
+set(SVR2011_PGO_USE "" CACHE FILEPATH "Build with this merged profile (.profdata)")
+foreach(svr_opt_target svr2011 svr2011_recomp)
+    if(TARGET ${svr_opt_target})
+        if(SVR2011_LTO)
+            target_compile_options(${svr_opt_target} PRIVATE -flto=thin)
+        endif()
+        if(SVR2011_PGO_GEN)
+            target_compile_options(${svr_opt_target} PRIVATE -fprofile-generate=${SVR2011_PGO_GEN})
+        elseif(SVR2011_PGO_USE)
+            target_compile_options(${svr_opt_target} PRIVATE -fprofile-use=${SVR2011_PGO_USE}
+                -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+        endif()
+    endif()
+endforeach()
+if(SVR2011_LTO)
+    target_link_options(svr2011 PRIVATE -flto=thin)
+    if(WIN32)
+        target_link_options(svr2011 PRIVATE -Wl,/opt:lldltojobs=${SVR2011_LTO_JOBS}
+            -Wl,/lldltocache:${CMAKE_CURRENT_BINARY_DIR}/lto_cache)
+    else()
+        target_link_options(svr2011 PRIVATE -Wl,--thinlto-jobs=${SVR2011_LTO_JOBS})
+    endif()
+endif()
+if(SVR2011_PGO_GEN)
+    target_link_options(svr2011 PRIVATE -fprofile-generate=${SVR2011_PGO_GEN})
+    target_compile_definitions(svr2011 PRIVATE SVR2011_PGO_GEN_BUILD)  # (perf_hooks.cpp writes the profile every 20 s)
+endif()
+# Registers as locals (30 Nov performance look, item 2): the game's code generated with ctr / xer / cr / reserved /
+# the saved registers r14-r31 as local variables of each function (the Switch build's form). The generated code
+# itself comes from the codegen options (see docs: a config with the five *_as_local options and
+# switch/svr2011_codegen.toml's entries); this option only tells the port's hooks (caller_nv.h).
+option(SVR2011_NV_LOCALS "The generated code keeps r14-r31 as locals (hooks read a caller's through SVR_CALLER_NV)" OFF)
+if(SVR2011_NV_LOCALS)
+    target_compile_definitions(svr2011 PRIVATE SVR2011_NV_LOCALS)
+endif()
+
+# Direct calls (tools/direct_calls.py): game functions nobody in port/src names are called by their bodies, not by
+# their weak never-inlined hook symbols - so, with SVR2011_LTO, small ones inline into their callers. The header is
+# written again by every build and changes only when the set of named functions does (the generated code is then
+# recompiled). Off: every call goes through the weak symbol, as before.
+option(SVR2011_DIRECT_CALLS "Call unhooked game functions directly (inlinable with SVR2011_LTO)" OFF)
+if(SVR2011_DIRECT_CALLS AND TARGET svr2011_recomp)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(SVR2011_DIRECT_CALLS_HEADER ${CMAKE_CURRENT_BINARY_DIR}/direct_calls/svr2011_direct_calls.h)
+    set(SVR2011_DIRECT_CALLS_COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/direct_calls.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/generated/default ${SVR2011_DIRECT_CALLS_HEADER}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/switch ${CMAKE_CURRENT_SOURCE_DIR}/android
+        --touch ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/svr2011_recomp.dir/cmake_pch.hxx
+                ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/svr2011_recomp.dir/cmake_pch.hxx.cxx)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/generated/default/svr2011_init.cpp)
+        execute_process(COMMAND ${SVR2011_DIRECT_CALLS_COMMAND})
+    endif()
+    add_custom_target(svr2011_direct_calls COMMAND ${SVR2011_DIRECT_CALLS_COMMAND}
+        BYPRODUCTS ${SVR2011_DIRECT_CALLS_HEADER} VERBATIM)
+    add_dependencies(svr2011_direct_calls svr2011_codegen)
+    add_dependencies(svr2011_recomp svr2011_direct_calls)
+    target_precompile_headers(svr2011_recomp PRIVATE ${SVR2011_DIRECT_CALLS_HEADER})
+endif()
 # The SDK stages the GPU plugin (loaded at run time, never linked) only when
 # the exe relinks: a change to the plugin alone would leave a stale copy
 # beside the exe (and in Game Files / the release). Stage it on every build.
@@ -428,7 +501,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/svr2011_launcher.c")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${doc_path}")
     endforeach()
     add_executable(svr2011_modmaker WIN32
-        modmaker/app.cpp launcher/report_send.c launcher/update_log.c launcher/report_receipts.c modmaker/arena_page.cpp modmaker/star_page.cpp modmaker/threads_page.cpp modmaker/simple_star.cpp modmaker/simple_steps.cpp modmaker/simple_arena.cpp modmaker/simple_port.cpp modmaker/disc_list.cpp modmaker/mod_check.cpp modmaker/signs_page.cpp modmaker/forfun_page.cpp modmaker/title_page.cpp modmaker/caw_part_page.cpp modmaker/backgrounds_page.cpp modmaker/staff_page.cpp modmaker/show_page.cpp
+        modmaker/app.cpp launcher/report_send.c launcher/update_log.c launcher/report_receipts.c modmaker/arena_page.cpp modmaker/star_page.cpp modmaker/threads_page.cpp modmaker/simple_star.cpp modmaker/simple_steps.cpp modmaker/simple_arena.cpp modmaker/simple_port.cpp modmaker/disc_list.cpp modmaker/mod_check.cpp modmaker/signs_page.cpp modmaker/forfun_page.cpp modmaker/title_page.cpp modmaker/caw_part_page.cpp modmaker/backgrounds_page.cpp modmaker/staff_page.cpp modmaker/show_page.cpp modmaker/cutscenes_page.cpp
         modmaker/media_page.cpp modmaker/full_preview.cpp modmaker/audio_out.cpp modmaker/video_mf.cpp modmaker/hair_sim.cpp modmaker/model_materials.cpp modmaker/material_panel.cpp modmaker/moves_page.cpp modmaker/move_check.cpp modmaker/anims_page.cpp modmaker/assets_page.cpp
         modmaker/icons_page.cpp modmaker/caw_page.cpp modmaker/help_page.cpp modmaker/other_page.cpp modmaker/match_page.cpp
         modmaker/tool_run.cpp modmaker/session_log.cpp launcher/movie_maker.c launcher/bink_encode.c launcher/caw_import.c launcher/stfs.c launcher/move_warning.c
@@ -436,7 +509,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/svr2011_launcher.c")
         modmaker/svrfmt/wwe13.cpp modmaker/editor.cpp modmaker/char_preview.cpp modmaker/svrfmt/ring_kit.cpp modmaker/svrfmt/arena_build.cpp
         modmaker/svrfmt/pac.cpp modmaker/svrfmt/archive.cpp modmaker/svrfmt/texture.cpp modmaker/svrfmt/jboy.cpp modmaker/svrfmt/mod_travel.cpp modmaker/svrfmt/disc.cpp modmaker/pac_editor.cpp modmaker/loudness.cpp modmaker/port_page.cpp modmaker/attire_page.cpp
         modmaker/pac_attires.cpp modmaker/installed_page.cpp modmaker/svrfmt/char_fbx.cpp modmaker/rig_map.cpp launcher/unzip.c
-        modmaker/svrfmt/fbx_write.cpp modmaker/svrfmt/png.cpp modmaker/svrfmt/arena.cpp modmaker/svrfmt/arena_vis.cpp modmaker/svrfmt/arena_full.cpp
+        modmaker/svrfmt/fbx_write.cpp modmaker/svrfmt/png.cpp modmaker/svrfmt/arena.cpp modmaker/svrfmt/arena_vis.cpp modmaker/svrfmt/arena_stage.cpp modmaker/svrfmt/arena_full.cpp
         modmaker/svrfmt/arena_import.cpp modmaker/svrfmt/model_objects.cpp modmaker/svrfmt/zip_write.cpp
         modmaker/third_party/ufbx/ufbx.c launcher/bink_decode.c
         ${IMGUI_SRC}/imgui.cpp ${IMGUI_SRC}/imgui_draw.cpp ${IMGUI_SRC}/imgui_tables.cpp
@@ -456,7 +529,7 @@ if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher/svr2011_launcher.c")
     # (Media Foundation only when used: Windows "N" without the Media Feature Pack)
     target_link_options(svr2011_modmaker PRIVATE -Wl,/DELAYLOAD:mfplat.dll -Wl,/DELAYLOAD:mfreadwrite.dll)
     set_target_properties(svr2011_modmaker PROPERTIES OUTPUT_NAME "SvR2011 Mod Maker")
-    add_executable(svr2011_launcher WIN32 launcher/svr2011_launcher.c launcher/move_warning.c launcher/apk_package.c launcher/switch_package.c launcher/report.c launcher/report_send.c launcher/update_log.c launcher/report_receipts.c launcher/reports_tab.c launcher/suggestions_tab.c launcher/supporters_tab.c launcher/week_tab.c launcher/settings_page.c launcher/entrance_clash.c launcher/report_match.c launcher/report_flow.c launcher/stfs.c launcher/caw_import.c launcher/save_cleaner.c launcher/verify.c launcher/movie_maker.c launcher/bink_encode.c launcher/bink_decode.c launcher/updater.c launcher/release_check.c launcher/unzip.c launcher/mods_tab.c launcher/backgrounds.c launcher/music_tab.c launcher/roster_tab.c launcher/texpacks_tab.c launcher/ui_theme.c launcher/setup_tab.c launcher/discover_tab.c launcher/music_level.c launcher/nat_check.c launcher/launcher.rc src/utf8.manifest)
+    add_executable(svr2011_launcher WIN32 launcher/svr2011_launcher.c launcher/move_warning.c launcher/apk_package.c launcher/switch_package.c launcher/report.c launcher/report_send.c launcher/update_log.c launcher/report_receipts.c launcher/reports_tab.c launcher/suggestions_tab.c launcher/supporters_tab.c launcher/week_tab.c launcher/settings_page.c launcher/preinstall.c launcher/entrance_clash.c launcher/report_match.c launcher/report_flow.c launcher/stfs.c launcher/caw_import.c launcher/caw_edit.c launcher/save_cleaner.c launcher/verify.c launcher/movie_maker.c launcher/bink_encode.c launcher/bink_decode.c launcher/updater.c launcher/release_check.c launcher/unzip.c launcher/mods_tab.c launcher/backgrounds.c launcher/music_tab.c launcher/roster_tab.c launcher/texpacks_tab.c launcher/ui_theme.c launcher/setup_tab.c launcher/discover_tab.c launcher/music_level.c launcher/nat_check.c launcher/launcher.rc src/utf8.manifest)
     set_target_properties(svr2011_launcher PROPERTIES OUTPUT_NAME "SvR2011 Launcher")
     # The SvR Anthology launcher (branch anthology): SVR Anthology by Yumboy11 - his installer, then the game
     # with --game_data_root; no mods, no online (launcher/anthology_launcher.c).

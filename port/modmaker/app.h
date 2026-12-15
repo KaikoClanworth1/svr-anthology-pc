@@ -165,6 +165,7 @@ int ErrorCount(const std::vector<Problem>& p);
 bool FixButtons(const Problem& p, bool accent_first = true);
 // Runs a fix and says so: "Done: <what>".
 void RunFix(const FixAction& f);
+bool TestFixWaiting();  // (--run-fix not pressed yet: --test-star-save waits for it)
 int FixesDone();
 // A fix that finished later (a tool it started): the pages check again, as after RunFix.
 void FixChanged();
@@ -264,13 +265,21 @@ const std::map<int, std::string>& MoveNames();
 struct EntranceInfo {
   int number = 0;
   std::string name;
-  std::string from;  // "" stock, else the pack folder's name
+  std::string from;   // "" stock, else the mod's folder name (a move pack's, or the superstar mod's that carries it)
+  std::wstring pack;  // "" stock, else the pack folder (the one with pack.txt)
+  std::string whose;  // "" stock, else WhoseMod of that mod
 };
+// Whose an installed mod's folder is, for the player: "Hulk Hogan" by X (its manifest's name= and author=; the folder's
+// name without one, "(its author isn't named)").
+std::string WhoseMod(const fs::path& mod);
 const std::vector<EntranceInfo>& Entrances();
 bool EntrancesReady();
 void ReloadEntrances();
 // A pack folder's entrances (its pack.txt pacentry EVP lines).
 std::vector<EntranceInfo> PackEntrances(const fs::path& pack);
+// One entrance out of a pack into a pack folder of its own (`to`): its script and timeline (EVPx / EVTx <n>), its
+// Create-An-Entrance parts (10000 + 1000k + n) and its pyro (prtcls.pac PCE6 / LPE6 <0nnn>). false: `to` is not usable.
+bool TakeEntrance(const fs::path& pack, int number, const fs::path& to);
 // The victory scenes a superstar can have (manifest victory=, docs/VICTORY_SCENES.md): the game's own singles ones
 // (pac\evt\Winning*.pac: 6000 + id for the superstars who have one, 7000-7107 the generic singles and divas ones)
 // and installed packs' EVP scripts numbered 6000-7999.
@@ -344,7 +353,7 @@ struct ProjectIn {
 
 // The project's type is its page. Pages the rail shows.
 enum class PageId { kArena, kEditor, kBackstage, kStar, kMoves, kSigns, kBackgrounds, kMedia, kMatch, kOther, kCaw, kAssets, kAnims, kIcons, kHelp, kPort, kAttire, kInstalled, kDiscs, kPortEntrance, kPortMoves, kPortTaunts,
-                    kStarPort, kArenaPort, kMovesPort, kBelts, kThreads, kTitle, kForFun, kCawPart, kStaff, kShow, kCount };  // (the last four: "From another game" / belt tabs)
+                    kStarPort, kArenaPort, kMovesPort, kBelts, kThreads, kTitle, kForFun, kCawPart, kStaff, kShow, kCutscenes, kCount };  // (the last four: "From another game" / belt tabs)
 // What only a project holds (materials, the FBX steps, Reduce detail, gear picks, an arena's camera...) for a mod:
 // the page's project keys without its files, every absolute path cut to its file name (nothing of the author's
 // folders goes out with a shared mod). UI thread (it reads the page). "" for a page with no project keys.
@@ -494,6 +503,7 @@ namespace signs_page { extern PageHooks hooks; void TestStart(const std::vector<
                        bool InstallPack(const std::string& id, const std::vector<ZipEntry>& files); }
 namespace caw_part_page { extern PageHooks hooks; void TestStart(const std::wstring& spec, const std::wstring& save); }
 namespace show_page { extern PageHooks hooks; void TestStart(const std::wstring& spec, const std::wstring& save); }
+namespace cutscenes_page { extern PageHooks hooks; void TestStart(const std::wstring& spec, const std::wstring& save); }
 namespace staff_page { extern PageHooks hooks; void TestStart(const std::wstring& spec, const std::wstring& save); }
 namespace title_page { extern PageHooks hooks; void TestStart(const std::wstring& spec, const std::wstring& save); }
 namespace backgrounds_page { extern PageHooks hooks; void TestStart(const std::vector<std::wstring>& files, const std::wstring& save); }

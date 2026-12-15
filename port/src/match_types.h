@@ -26,6 +26,9 @@ void LastMatch(uint32_t* rule, uint32_t* arena);
 uint32_t MatchPlacements();
 // A backstage match's rule (its rooms are bg78 - where backstage mods play).
 bool BackstageRule(uint32_t rule);
+// The menu's label (string id) of the TWO ON TWO -> BACKSTAGE area row playing `rule` (0x70-0x76), 0 unknown -
+// online PORT RULES' area names (online_rules.cpp). Read as the menu table is.
+uint32_t BackstageAreaLabel(uint32_t rule);
 
 // Match type mods: each match type the port adds is on unless
 // <game>\Mods\MatchTypes\<id>\disabled exists (the launcher's Mods tab; read
@@ -82,6 +85,20 @@ void SlobberKnockerUpdate(PPCContext& ctx, uint8_t* base);
 
 // The count over a Slobber Knocker match (slobber_knocker.cpp).
 void InstallSlobberKnockerOverlay(rex::ui::ImGuiDrawer* drawer);
+
+// SPECIAL REFEREE (special_referee.cpp): each world update of such a match (match_types.cpp), and the prompt shown
+// while a pin or a count-out waits on a player refereeing.
+void SpecialRefereeUpdate(uint8_t* base);
+void InstallSpecialRefereeOverlay(rex::ui::ImGuiDrawer* drawer);
+// The match set up is a SPECIAL REFEREE one (extra_universe.cpp: no story scenes - the people they bring would join a match
+// that holds 6).
+bool SpecialRefereeMatch();
+// A Universe card (88 bytes) as the game reads it: a finished SPECIAL REFEREE match's counts only the people it lists.
+void SpecialRefereeCard(uint8_t* card);
+// The character select panel that picks the special referee (-1: not a SPECIAL REFEREE's select screen).
+int SpecialRefereeSelectSlot(uint8_t* base);
+// A character select panel about to draw (its cursor + 28, as sub_82467C18 gets it): the referee's gets a REFEREE mark.
+void SpecialRefereeSelectPanel(uint8_t* base, uint32_t panel);
 
 // GAUNTLET ELIMINATOR (gauntlet_eliminator.cpp): the match set up is one
 // (match_types.cpp), a new one starts, each world update while it runs,

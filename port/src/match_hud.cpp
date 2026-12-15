@@ -10,6 +10,7 @@
 #include <imgui.h>
 
 #include "frame_rate.h"
+#include "touch_controls.h"
 #include "util.h"
 
 namespace {
@@ -89,7 +90,10 @@ void DrawHudPanel(float dw, float dh, const std::string& left, const std::string
   const ImVec2 lt = Size(g_title, size, left), rt = Size(g_title, size, right);
   const float pad_x = 26.0f * g.s, pad_y = 7.0f * g.s, lean = 12.0f * g.s;
   const float w = lt.x + gap + rt.x + pad_x * 2, h = std::max(lt.y, rt.y) + pad_y * 2;
-  const ImVec2 a(g.x + (g.w - w) * 0.5f, g.y + g.h * 0.03f), b(a.x + w, a.y + h);
+  // (touch controls: BACK and START are drawn over it at the top of a match - the "A" of YOU REFEREE's prompt couldn't
+  // be read, Fold 15 Dec - so it goes below them)
+  const float x = g.x + (g.w - w) * 0.5f, top = TouchControlsClearTop(x, x + w + lean, g.y + g.h * 0.03f, h);
+  const ImVec2 a(x, top), b(a.x + w, a.y + h);
   Panel(dl, a, b, lean, g.s, 1.0f);
   Text(dl, g_title, size, ImVec2(a.x + pad_x + lean * 0.5f, a.y + pad_y), kGold, left);
   Text(dl, g_title, size, ImVec2(a.x + pad_x + lean * 0.5f + lt.x + gap, a.y + pad_y), kWhite, right);
@@ -109,6 +113,17 @@ void DrawHudBanner(float dw, float dh, const std::string& big, const std::string
   const float cx = (a.x + b.x + lean) * 0.5f;
   Text(dl, g_title, bs, ImVec2(cx - bt.x * 0.5f, a.y + 8.0f * g.s), kWhite, big, alpha);
   Text(dl, g_title, ss, ImVec2(cx - st.x * 0.5f, a.y + 14.0f * g.s + bt.y), kGold, sub, alpha);
+}
+
+void DrawHudTag(float dw, float dh, float x, float y, const std::string& text, float alpha) {
+  const Area g = GameArea(dw, dh);
+  const float size = 25.0f * g.s, lean = 10.0f * g.s, pad = 12.0f * g.s;
+  const ImVec2 t = Size(g_title, size, text);
+  const float h = t.y + 8.0f * g.s;
+  const ImVec2 a(g.x + g.w * x + 6.0f * g.s, g.y + g.h * y - h * 0.5f), b(a.x + t.x + pad * 2, a.y + h);
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  Panel(dl, a, b, lean, g.s * 0.8f, alpha);
+  Text(dl, g_title, size, ImVec2(a.x + pad + lean * 0.5f, a.y + 4.0f * g.s), kGold, text, alpha);
 }
 
 HudRowHits DrawHudRow(float dw, float dh, float y, const std::string& label, const std::string& value,

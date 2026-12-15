@@ -539,6 +539,10 @@ class PageTouch final : public rex::ui::WindowInputListener {
     if (w <= 0 || h <= 0) return;
     const ImVec2 at(e.x() / w, e.y() / h);
     std::lock_guard lock(g_tap_mutex);
+    // (a finger already down as the page opened - on the on-screen A, which opened it - is the on-screen pad's: taken
+    // here, its A never came up, and each letter typed on the phone's keyboard got a "1" after it, the key under the
+    // page's cursor - Fold, 15 Dec)
+    if (e.action() != A::kDown && !g_downs.count(e.pointer_id())) return;
     if (e.action() == A::kDown) {
       g_downs[e.pointer_id()] = at;
     } else if (e.action() == A::kUp) {
@@ -861,6 +865,20 @@ bool ReportPage::DrawEditor(ImGuiIO& io, ImDrawList* dl, float s, const std::fun
   ImGui::End();
   ImGui::PopStyleColor(2);
   ImGui::PopStyleVar(2);
+  // The text as typed, drawn over the panel: the ImGui box sits under the page's foreground drawing (on a phone it
+  // showed nothing). Long text: its end stays in sight.
+  {
+    const float fs = 20 * s, pad = 10 * s;
+    dl->AddRectFilled(ta, tb, IM_COL32(34, 34, 40, 255), 4 * s);
+    dl->AddRect(ta, tb, IM_COL32(150, 18, 20, 255), 4 * s, 0, 1.5f * s);
+    const float wrap = tb.x - ta.x - 2 * pad;
+    const ImVec2 z = TextSize(g_menu_font, fs, buf_[0] ? buf_ : "A", multi ? wrap : 0);
+    const float room = tb.y - ta.y - 2 * pad;
+    const float y = multi ? ta.y + pad + std::min(0.0f, room - z.y) : (ta.y + tb.y - z.y) * 0.5f;
+    dl->PushClipRect(ImVec2(ta.x + 2, ta.y + 2), ImVec2(tb.x - 2, tb.y - 2), true);
+    Text(dl, g_menu_font, fs, ImVec2(ta.x + pad, y), kWhite, buf_, multi ? wrap : 0);
+    dl->PopClipRect();
+  }
 
   // The keys.
   const float kx = 190, ky = multi ? 372 : 236, kw = 90, kh = 44;

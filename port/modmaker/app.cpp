@@ -688,6 +688,7 @@ bool TestFixOn(const std::vector<Problem>& problems) {
   return true;
 }
 int FixesDone() { return g_fixes_done; }
+bool TestFixWaiting() { return !g_test_fix.empty(); }
 void FixChanged() { ++g_fixes_done; }
 
 // The mod folders threads_parts.py found no colour masks in, kept in <game>\Mods\.convert\threads_no_masks.txt (one
@@ -1183,8 +1184,16 @@ void LoadMoveset() {
   if (g_game.empty()) return;
   Bytes d;
   Epac e;
-  if (ReadFile(PathStr(fs::path(g_game) / L"pac" / L"misc.pac"), d) && EpacRead(d, e))
-    for (const auto& g : e.groups)
+  // The move records (MOVS / WAZE): the disc's misc.pac, then each installed DLC package's (report eb850d: a DLC
+  // move - its record live in the package's misc.pac where the disc's is cut, no move kinds - counted as one the game
+  // can't play, and left out of an imported moveset). A DLC record takes an id the disc has no record for, or one
+  // whose disc record has no move kinds.
+  const auto read_waze = [&](const fs::path& pac, bool dlc) {
+    Bytes pd;
+    Epac pe;
+    if (!ReadFile(PathStr(pac), pd) || !EpacRead(pd, pe)) return 0;
+    int taken = 0;
+    for (const auto& g : pe.groups)
       for (const auto& en : g.entries) {
         if (g.type != "MOVS" || en.name.rfind("WAZE", 0) != 0) continue;
         const Bytes raw = Unpack(en.data);
@@ -1198,14 +1207,33 @@ void LoadMoveset() {
           m.id = Le16(r + 0x90);
           const char* nm = reinterpret_cast<const char*>(r + 0x10);
           m.name.assign(nm, strnlen(nm, 64));
-          if (!m.id || m.name.empty() || g_move_infos.count(m.id)) continue;
+          if (!m.id || m.name.empty()) continue;
           std::memcpy(m.bits, r, 16);
           m.situation = r[0x73];
+          const auto has_kinds = [](const MoveInfo& x) {
+            return std::any_of(std::begin(x.bits), std::end(x.bits), [](uint8_t b) { return b != 0; });
+          };
+          if (const auto it = g_move_infos.find(m.id); it != g_move_infos.end()) {
+            if (!dlc || has_kinds(it->second) || !has_kinds(m)) continue;
+          }
           g_move_infos[m.id] = std::move(m);
+          ++taken;
         }
       }
-  d.clear();
-  e = Epac();
+    return taken;
+  };
+  read_waze(fs::path(g_game) / L"pac" / L"misc.pac", false);
+  {
+    std::error_code dec;
+    std::vector<fs::path> pkgs;
+    for (const auto& pkg : fs::directory_iterator(
+             fs::path(g_game) / L"UserData" / L"0000000000000000" / L"5451085D" / L"00000002", dec))
+      if (fs::is_regular_file(pkg.path() / L"pac" / L"misc.pac", dec)) pkgs.push_back(pkg.path());
+    std::sort(pkgs.begin(), pkgs.end());
+    int dlc_moves = 0;
+    for (const auto& pkg : pkgs) dlc_moves += read_waze(pkg / L"pac" / L"misc.pac", true);
+    if (dlc_moves) Log("moveset: " + std::to_string(dlc_moves) + " moves from the installed DLC packages' misc.pac");
+  }
   std::map<int, std::string> names;
   if (ReadFile(PathStr(fs::path(g_game) / L"pac" / L"ch" / L"chEtc.pac"), d) && EpacRead(d, e))
     for (const auto& g : e.groups)
@@ -1297,9 +1325,55 @@ std::vector<EntranceInfo> PackEntrances(const fs::path& pack) {
     Bytes f;
     if (ReadFile(PathStr(pack / Wide(file)), f)) i.name = EvpName(f);
     i.from = PathStr(pack.filename());
+    i.pack = pack.wstring();
     out.push_back(std::move(i));
   }
   return out;
+}
+
+std::string WhoseMod(const fs::path& mod) {
+  std::string title = PathStr(mod.filename()), author;
+  Bytes man;
+  if (ReadFile(PathStr(mod / L"manifest.txt"), man)) {
+    std::istringstream in(std::string(man.begin(), man.end()));
+    for (std::string l; std::getline(in, l);) {
+      while (!l.empty() && std::isspace(uint8_t(l.back()))) l.pop_back();
+      if (l.rfind("name=", 0) == 0 && l.size() > 5) title = l.substr(5);
+      else if (l.rfind("author=", 0) == 0) author = l.substr(7);
+    }
+  }
+  return "\"" + title + "\" " + (author.empty() ? "(its author isn't named)" : "by " + author);
+}
+
+bool TakeEntrance(const fs::path& pack, int number, const fs::path& to) {
+  Bytes t;
+  if (number <= 0 || number >= 10000 || !ReadFile(PathStr(pack / L"pack.txt"), t)) return false;
+  std::string lines;
+  bool script = false;
+  std::istringstream in(std::string(t.begin(), t.end()));
+  for (std::string line; std::getline(in, line);) {
+    char pac[260], group[16], name[64], file[260];
+    if (std::sscanf(line.c_str(), "pacentry %259s %15s %63s %259[^\r\n]", pac, group, name, file) != 4) continue;
+    if (!*name || std::strspn(name, "0123456789") != std::strlen(name)) continue;
+    const std::string g = group;
+    const int n = std::atoi(name);
+    const bool evt = g.rfind("EVP", 0) == 0 || g.rfind("EVT", 0) == 0, pyro = g == "PCE6" || g == "LPE6";
+    if (!(evt && (n >= 10000 ? n % 1000 : n) == number) && !(pyro && n == number)) continue;
+    // (named by its entry, not as the pack had it: no other file of the mod's own pack is written over)
+    const std::string as = (evt ? "entrance/" : "pyro/") + g + "_" + name + ".bin";
+    std::string from = file;
+    while (!from.empty() && std::isspace(uint8_t(from.back()))) from.pop_back();
+    Bytes f;
+    std::error_code ec;
+    fs::create_directories((to / fs::u8path(as)).parent_path(), ec);
+    if (!ReadFile(PathStr(pack / Wide(from)), f) || !WriteFile(PathStr(to / fs::u8path(as)), f)) {
+      Log("entrance " + std::to_string(number) + " of " + PathStr(pack) + ": " + from + " couldn't be copied");
+      return false;
+    }
+    lines += std::string("pacentry ") + pac + " " + g + " " + name + " " + as + "\n";
+    script |= n == number && g.rfind("EVP", 0) == 0;
+  }
+  return script && WriteFile(PathStr(to / L"pack.txt"), Bytes(lines.begin(), lines.end()));
 }
 
 void ReloadEntrances() {
@@ -1331,8 +1405,13 @@ void ReloadEntrances() {
       for (const auto& e : fs::directory_iterator(fs::path(game) / L"Mods" / where, ec)) {
         if (!e.is_directory(ec) || fs::exists(e.path() / L"disabled", ec)) continue;
         const fs::path pack = std::wstring(where) == L"Moves" ? e.path() : e.path() / L"moves";
-        for (auto& i : PackEntrances(pack))
+        auto list = PackEntrances(pack);
+        const std::string whose = list.empty() ? "" : WhoseMod(e.path());  // (said before it is copied into another mod)
+        for (auto& i : list) {
+          i.from = PathStr(e.path().filename());  // (a superstar mod's: the mod, not its "moves")
+          i.whose = whose;
           if (!IsVictoryNumber(i.number) && seen.insert(i.number).second) out.push_back(std::move(i));
+        }
       }
     std::sort(out.begin(), out.end(), [](const EntranceInfo& a, const EntranceInfo& b) { return a.number < b.number; });
     g_entrances_next = std::move(out);
@@ -1385,7 +1464,10 @@ const std::vector<EntranceInfo>& Victories() {
     for (const auto& e : fs::directory_iterator(fs::path(g_game) / L"Mods" / where, ec)) {
       if (!e.is_directory(ec) || fs::exists(e.path() / L"disabled", ec)) continue;
       for (auto& i : PackEntrances(std::wstring(where) == L"Moves" ? e.path() : e.path() / L"moves"))
-        if (IsVictoryNumber(i.number) && seen.insert(i.number).second) v.push_back(std::move(i));
+        if (IsVictoryNumber(i.number) && seen.insert(i.number).second) {
+          i.from = PathStr(e.path().filename()), i.whose = WhoseMod(e.path());  // (the mod, not its "moves")
+          v.push_back(std::move(i));
+        }
     }
   std::sort(v.begin(), v.end(), [](const EntranceInfo& a, const EntranceInfo& b) { return a.number < b.number; });
   return v;
@@ -2526,6 +2608,7 @@ const PageDesc kPages[] = {
     {PageId::kTitle, "Championship titles", "", &title_page::hooks, nullptr},
     {PageId::kStaff, "Staff", "", &staff_page::hooks, nullptr},
     {PageId::kShow, "Universe show", "", &show_page::hooks, nullptr},
+    {PageId::kCutscenes, "Cutscenes", "", &cutscenes_page::hooks, nullptr},
     {PageId::kCawPart, "CAW glasses", "", &caw_part_page::hooks, nullptr},
     {PageId::kMedia, "Media", "", &media_page::hooks, nullptr},
     {PageId::kMatch, "Match types", "", &match_page::hooks, nullptr},
@@ -2589,7 +2672,7 @@ const Group kGroups[] = {
     {"Arena", "", {{"Arena", PageId::kArena}, {"Backstage", PageId::kBackstage}, {"3D editor", PageId::kEditor},
                    {"Staff", PageId::kStaff}, {"From another game", PageId::kArenaPort}}},
     {"Moves & entrances", "", {{"Moves", PageId::kPortMoves}, {"Taunts", PageId::kPortTaunts}, {"Entrance", PageId::kPortEntrance},
-                               {"Move pack", PageId::kMoves}, {"From another game", PageId::kMovesPort}}},
+                               {"Move pack", PageId::kMoves}, {"Cutscenes", PageId::kCutscenes}, {"From another game", PageId::kMovesPort}}},
     {"Media", "", {{"Crowd signs", PageId::kSigns}, {"Menu backgrounds", PageId::kBackgrounds},
                    {"Titantron videos", PageId::kMedia, 0}, {"Menus & renders", PageId::kMedia, 1}, {"Audio", PageId::kMedia, 2},
                    {"Belts & weapons", PageId::kBelts}, {"Titles", PageId::kTitle}, {"CAW glasses", PageId::kCawPart}, {"Universe shows", PageId::kShow}}},
@@ -2739,7 +2822,7 @@ bool PageByName(const std::wstring& name, PageId& page) {
       {L"port-taunts", PageId::kPortTaunts, -1}, {L"taunts", PageId::kPortTaunts, -1},
       {L"superstar-port", PageId::kStarPort, -1}, {L"arena-port", PageId::kArenaPort, -1},
       {L"moves-port", PageId::kMovesPort, -1}, {L"belts", PageId::kBelts, -1}, {L"threads", PageId::kThreads, -1},
-      {L"titles", PageId::kTitle, -1}, {L"forfun", PageId::kForFun, -1}, {L"caw-glasses", PageId::kCawPart, -1}, {L"staff", PageId::kStaff, -1}, {L"show", PageId::kShow, -1}};
+      {L"titles", PageId::kTitle, -1}, {L"forfun", PageId::kForFun, -1}, {L"caw-glasses", PageId::kCawPart, -1}, {L"staff", PageId::kStaff, -1}, {L"show", PageId::kShow, -1}, {L"cutscenes", PageId::kCutscenes, -1}};
   for (const auto& n : kNames)
     if (name == n.name) {
       page = n.page;
@@ -2814,6 +2897,7 @@ std::wstring ProjectIn::Extract(const std::string& name) const {
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)))
     cache = fs::path(p) / L"SvR2011 Mod Maker" / L"projects" / dir.stem();
   if (p) CoTaskMemFree(p);
+  if (const wchar_t* own = _wgetenv(L"SVR2011_MM_PROJECTS"); own && *own) cache = fs::path(own) / dir.stem();  // (test runs)
   std::error_code ec;
   fs::create_directories(cache, ec);
   const fs::path out = cache / fs::u8path(name);
@@ -3467,7 +3551,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   std::string star_moveset, star_import_moveset;
   int star_entrance = 0;
   int star_victory = 0;
-  std::wstring title_spec, title_save, caw_part_spec, caw_part_save, staff_spec, staff_save, show_spec, show_save;
+  std::wstring title_spec, title_save, caw_part_spec, caw_part_save, staff_spec, staff_save, show_spec, show_save, cut_spec, cut_save;
   std::wstring forfun_arena, forfun_star;
   std::wstring star_victory_song, media_victory;
   std::wstring star_model, star_song, star_movie, star_picture, star_voice, star_save, sign_save, media_save, media_video;
@@ -3706,9 +3790,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       auto put = [&](const std::string& who, const std::vector<Problem>& p) {
         for (const auto& x : p) text += who + (x.error ? " | MUST FIX | " : " | check | ") + x.text + (x.fix.empty() ? "" : " | " + x.fix) + "\n";
       };
+      while (!g_game.empty() && !EntrancesReady()) Sleep(20);  // (read in the background: the entrance checks need them)
       put("(set)", CheckInstalledSet());
       std::error_code ec;
-      for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes", "CawParts", "Staff", "Shows"})
+      for (const char* kind : {"Superstars", "Attires", "Arenas", "Moves", "Backstage", "Signs", "Media", "Backgrounds", "MatchTypes", "CawParts", "Staff", "Shows", "Cutscenes"})
         for (const auto& e : fs::directory_iterator(fs::path(g_game) / L"Mods" / kind, ec))
           if (e.is_directory(ec) && e.path().filename().wstring()[0] != L'.') put(std::string(kind) + "/" + Utf8(e.path().filename().wstring()), CheckModFolder(kind, e.path()));
       WriteFile(Utf8(out), Bytes(text.begin(), text.end()));
@@ -3757,6 +3842,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       const std::wstring v = argv[++i];
       const size_t c = v.rfind(L',');
       std::string text;
+      while (!g_game.empty() && !EntrancesReady()) Sleep(20);
       for (const auto& x : CheckSvrmod(v.substr(0, c))) text += std::string(x.error ? "MUST FIX | " : "check | ") + x.text + "\n";
       if (text.empty()) text = "clean\n";
       if (c != std::wstring::npos) WriteFile(Utf8(v.substr(c + 1)), Bytes(text.begin(), text.end()));
@@ -3962,6 +4048,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     else if (!wcscmp(argv[i], L"--test-caw-part-save") && more) caw_part_save = argv[++i];
     else if (!wcscmp(argv[i], L"--test-title-save") && more) title_save = argv[++i];
     else if (!wcscmp(argv[i], L"--staff-test") && more) staff_spec = argv[++i];
+    else if (!wcscmp(argv[i], L"--cutscene-test") && more) cut_spec = argv[++i];
+    else if (!wcscmp(argv[i], L"--test-cutscene-save") && more) cut_save = argv[++i];
     else if (!wcscmp(argv[i], L"--test-staff-save") && more) staff_save = argv[++i];
     else if (!wcscmp(argv[i], L"--show-test") && more) show_spec = argv[++i];
     else if (!wcscmp(argv[i], L"--test-show-save") && more) show_save = argv[++i];
@@ -4061,6 +4149,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   forfun_page::TestStart(forfun_arena, forfun_star);
   title_page::TestStart(title_spec, title_save);
   staff_page::TestStart(staff_spec, staff_save);
+  cutscenes_page::TestStart(cut_spec, cut_save);
   show_page::TestStart(show_spec, show_save);
   caw_part_page::TestStart(caw_part_spec, caw_part_save);
   if (const size_t c = media_victory.find(L','); c != std::wstring::npos) media_page::TestVictory(_wtoi(media_victory.c_str()), media_victory.substr(c + 1));
