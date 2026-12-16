@@ -166,8 +166,12 @@ static int check_game(const WCHAR *dir, WCHAR *why, size_t cap)
         return 0;
     }
     if (!join(p, dir, L"pac") || !dir_exists(p)) { wcscpy_s(why, cap, L"no pac folder: the install is not complete"); return 0; }
-    if (inside(dir, s_dir) || inside(s_dir, dir)) {
-        wcscpy_s(why, cap, L"keep the Anthology and this launcher in separate folders");
+    if (inside(dir, s_dir)) {   /* (report 9cc930: "separate folders" alone didn't say what to do) */
+        wcscpy_s(why, cap, L"it is inside this launcher's folder. Move it out (e.g. to the drive itself), then Browse to it.");
+        return 0;
+    }
+    if (inside(s_dir, dir)) {
+        wcscpy_s(why, cap, L"this launcher is inside it. Move the launcher's folder out of it, then start it again.");
         return 0;
     }
     wcscpy_s(why, cap, L"ready");
@@ -596,6 +600,8 @@ static void refresh(void)
     int inst_ok = check_installer(s_inst, why, 300), there;
     set_text(ID_ISO_EDIT, s_iso);
     set_text(ID_INST_EDIT, s_inst);
+    if (inst_ok && inside(s_inst, s_dir))
+        wcscpy_s(why, 300, L"it is inside this launcher's folder. Move the installer's folder out first, then Browse to it.");
     swprintf_s(t, 400, L"Installer: %s", why);
     set_text(ID_INST_STATUS, t);
     EnableWindow(ctl(ID_INST_RUN), inst_ok && s_iso[0] && !s_installer);
@@ -611,6 +617,8 @@ static void refresh(void)
     EnableWindow(ctl(ID_README), s_inst[0] && has_file(s_inst, L"Readme.txt"));
     if (s_ready)
         swprintf_s(t, 400, L"Ready: %s", s_game);
+    else if (s_game[0] && (inside(s_game, s_dir) || inside(s_dir, s_game)) && has_file(s_game, L"default.xex"))
+        wcscpy_s(t, 400, L"The Anthology and this launcher need separate folders: see Setup, step 3.");
     else
         wcscpy_s(t, 400, L"SVR Anthology isn't set up yet: open Setup (your ISO, Yumboy11's installer, his saves and DLC).");
     set_text(ID_STATUS, t);
@@ -669,6 +677,13 @@ static void run_installer(void)
     if (inside(s_inst, s_iso)) {
         MessageBoxW(s_wnd, L"Yumboy11's installer can't be inside the original game's folder. Put the installer "
                            L"folder somewhere else.", WINDOW_TITLE, MB_ICONWARNING);
+        return;
+    }
+    if (inside(s_inst, s_dir)) {   /* (it installs next to itself, and an Anthology in here can't be played) */
+        MessageBoxW(s_wnd, L"Yumboy11's installer is inside this launcher's folder. It would put the Anthology in here "
+                           L"too, and the Anthology and this launcher need separate folders.\n\nMove the installer's "
+                           L"folder out first (for example to the drive itself), then choose it again with Browse in "
+                           L"step 2.", WINDOW_TITLE, MB_ICONWARNING);
         return;
     }
     swprintf_s(m, 1600,
@@ -820,12 +835,13 @@ static void installer_done(DWORD code)
     WCHAR out[MAX_PATH], why[300], m[400];
     CloseHandle(s_installer);
     s_installer = NULL;
+    why[0] = 0;
     if (join(out, s_inst, ANTHOLOGY_GAME) && check_game(out, why, 300)) {
         wcscpy_s(s_game, MAX_PATH, out);
         save_paths();
         set_text(ID_SETUP_STATUS, L"The Anthology is installed. Set up its saves and DLC (step 4), then PLAY.");
     } else {
-        swprintf_s(m, 400, L"The installer closed (code %lu) and there is no complete Anthology folder yet.", code);
+        swprintf_s(m, 400, L"The installer closed (code %lu), but its Anthology folder can't be used yet: %s", code, why);
         set_text(ID_SETUP_STATUS, m);
     }
     refresh();
