@@ -8,6 +8,7 @@
 // (the SDK's keyboard driver reads its keybind_* settings every poll, so a change
 // applies at once too) and each player's controller (pad_map.h), and LANGUAGE.
 
+#include "anthology.h"
 #include "frame_rate.h"
 #include "free_cam.h"
 #include "graphics_page.h"
@@ -217,12 +218,15 @@ bool HasLightBeams() {
   static const bool has = !rex::cvar::GetFlagByName("native_light_beams").empty();
   return has;
 }
+// The Anthology build has no online and no mods: their rows would change nothing.
+bool AnthologyHas(Row id) { return !svr2011::kAnthology || (id != kPing && id != kRouterPort && id != kExtraUniverse); }
 const std::vector<Row>& TabRows(int tab) {
   static const std::array<std::vector<Row>, kTabs> rows = [] {
     std::array<std::vector<Row>, kTabs> r;
     for (int t = 0; t < kTabs; ++t)
       for (Row id : kTabRowsAll[t])
-        if ((id != kShadows || HasShadows()) && (id != kLightBeams || HasLightBeams()) && (id != kVsStyle || !svr2011::VsStyles().empty()))
+        if ((id != kShadows || HasShadows()) && (id != kLightBeams || HasLightBeams()) && (id != kVsStyle || !svr2011::VsStyles().empty()) &&
+            AnthologyHas(id))
           r[t].push_back(id);
     return r;
   }();

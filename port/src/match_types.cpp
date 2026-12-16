@@ -545,7 +545,8 @@ std::vector<uint8_t> WithRows(const uint8_t* table, uint32_t size) {
     out.insert(out.end(), rec, rec + kRec);
     // CREATE MODES -> SUPERSTAR LOOKS (stock_looks_page.h) after CREATE A MOVE-SET (0xA043), the group's last: a
     // copy of it (node id too, as REPORT A PROBLEM below), its own label; the page opens on choosing it (menu_hooks.cpp).
-    if (Rd32(rec) == 0xA043 && Rd32(rec + 0x18) == svr2011::kCreateModesGroup && (Rd32(rec + 0x3C) & 2)) {
+    // (not in the Anthology build: the looks are a mod, so the page would change nothing)
+    if (!svr2011::kAnthology && Rd32(rec) == 0xA043 && Rd32(rec + 0x18) == svr2011::kCreateModesGroup && (Rd32(rec + 0x3C) & 2)) {
       uint8_t* prev = out.data() + out.size() - kRec;
       std::vector<uint8_t> copy(prev, prev + kRec);
       Wr32(copy.data() + 0x00, svr2011::kStockLooksLabel);

@@ -122,14 +122,15 @@ bool FixNodeOrder(std::vector<uint8_t>& d) {
   return true;
 }
 
-void PatchMenu(const std::filesystem::path& file) {
+// True when the table has the port's rows (now, or already).
+bool PatchMenu(const std::filesystem::path& file) {
   std::vector<uint8_t> d;
   {
     std::ifstream in(file, std::ios::binary);
-    if (!in) return;
+    if (!in) return false;
     d.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
-  if (d.size() < kMflo + kMfloSlot) return;
+  if (d.size() < kMflo + kMfloSlot) return false;
   // The table's header (records, shown records): the disc's, after each patch
   // (v0.1-v0.3: GRAPHICS, EXIT; + ACHIEVEMENTS; v1.0.4: + LANGUAGE; v2.0.3:
   // + JUKEBOX; v2.0.5: + CONTROLS; v2.0.6: + BACKGROUNDS; v2.1.4: + WEAPONS). Each step takes the table from one
@@ -140,7 +141,7 @@ void PatchMenu(const std::filesystem::path& file) {
   using State = std::pair<uint32_t, uint32_t>;
   const State before = state();
   const bool node_fixed = FixNodeOrder(d);  // (v1.0.4)
-  auto fail = [&] { REXLOG_WARN("{}: unexpected menu table; not patched", file.string()); };
+  auto fail = [&] { REXLOG_WARN("{}: unexpected menu table; not patched", file.string()); return false; };
   // Room for the records: hidden ones (never shown) go, the main menu's second
   // ONLINE and a NEW SUPERSTAR copy; the table can't move (tools/patch_menu.py).
   if (state() == State(0xE4, 0xDC)) {
@@ -191,17 +192,18 @@ void PatchMenu(const std::filesystem::path& file) {
   }
   if (state() != State(0xE5, 0xE4) || !Find(d, 0xAFC5, 0x05) || !Find(d, 0xAFC7, 0x11) || !Find(d, kWeaponsLabel, 0x11))
     return fail();
-  if (state() == before && !node_fixed) return;  // patched already
+  if (state() == before && !node_fixed) return true;  // patched already
   const auto tmp = file.string() + ".tmp";
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
-    if (!out) return;
+    if (!out) return false;
   }
   std::error_code ec;
   std::filesystem::rename(tmp, file, ec);
   if (!ec) REXLOG_INFO("{}: {}", file.string(), state() == before ? "MY WWE -> OPTIONS back fixed (node order)"
                                                                  : "added CONTROLS, GRAPHICS, LANGUAGE, BACKGROUNDS, WEAPONS, ACHIEVEMENTS, JUKEBOX and EXIT");
+  return !ec;
 }
 
 }  // namespace
@@ -224,8 +226,10 @@ void PatchAnthologyFiles(rex::filesystem::VirtualFileSystem* vfs, const std::fil
     if (dev->Initialize() && vfs->RegisterDevice(std::move(dev)))
       vfs->RegisterSymbolicLink("\\Device\\Harddisk0\\Partition1\\anthx", "\\ANTHOLOGYX");
   }
-  // The original game's files (size, FNV-1a 64): only those get the port's
-  // changes; an Anthology file that differs is the Anthology's and is used as it is.
+  // The original game's files (size, FNV-1a 64) get the port's changes; an Anthology file that differs is the
+  // Anthology's and is used as it is - but menu.pac: Yumboy11's differs from the disc's by one byte of its
+  // directory, the menu table is the disc's, so a copy of his takes the port's rows too (GRAPHICS, CONTROLS...:
+  // players' reports, 16 Dec). PatchMenu checks the table; one it doesn't know is used as it is.
   struct Original {
     const char* rel;
     uintmax_t size;
@@ -247,7 +251,8 @@ void PatchAnthologyFiles(rex::filesystem::VirtualFileSystem* vfs, const std::fil
     }
     uint64_t h = 0xcbf29ce484222325ull;
     for (uint8_t b : d) h = (h ^ b) * 0x100000001b3ull;
-    if (d.size() != o.size || h != o.fnv) {
+    const bool menu = fs::path(o.rel).filename() == "menu.pac";
+    if (d.size() != o.size || (h != o.fnv && !menu)) {
       REXLOG_INFO("[svr2011] anthology: {} is the Anthology's own - used as it is", o.rel);
       fs::remove(dst, ec);
       continue;
@@ -262,10 +267,14 @@ void PatchAnthologyFiles(rex::filesystem::VirtualFileSystem* vfs, const std::fil
     }
     fs::rename(tmp, dst, ec);
     if (ec) continue;
-    if (fs::path(o.rel).filename() == "string.pac") {
+    if (!menu) {
       PatchOnlineStrings(dst);
     } else {
-      PatchMenu(dst);
+      if (!PatchMenu(dst)) {
+        REXLOG_WARN("[svr2011] anthology: {}'s menu table is not one the port knows - used as it is", o.rel);
+        fs::remove(dst, ec);
+        continue;
+      }
       SetAnthologyMenuPac(dst);
     }
     linked.push_back(&o);
@@ -282,7 +291,10 @@ void PatchAnthologyFiles(rex::filesystem::VirtualFileSystem* vfs, const std::fil
     std::string rel = o->rel;
     for (char& c : rel)
       if (c == '/') c = '\\';
-    vfs->RegisterSymbolicLink("\\Device\\Harddisk0\\Partition1\\" + rel, "\\ANTHOLOGYPC\\" + rel);
+    // (a link for one file is only found by the path the game opens it with - virtual_file_system.cpp OpenFile: it
+    // opens D:\pac\..., so the drive's names too, not only what they stand for)
+    for (const char* root : {"d:\\", "game:\\", "\\Device\\Harddisk0\\Partition1\\"})
+      vfs->RegisterSymbolicLink(root + rel, "\\ANTHOLOGYPC\\" + rel);
     REXLOG_INFO("[svr2011] anthology: {} with the port's changes (a copy in {})", o->rel, out.string());
   }
 }

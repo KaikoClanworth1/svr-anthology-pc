@@ -98,11 +98,14 @@ void HideOnlineRows(uint8_t* table, uint32_t size) {
   uint32_t hidden = 0;
   for (uint32_t i = 0; i < total; ++i) {
     uint8_t* r = table + 0x28 + i * 0x74;
-    if (Be32(r + 0x18) == 1 && Be32(r) == 0xA02E && !(r[0x41] & 1)) r[0x41] |= 1, ++hidden;  // (main menu, Xbox LIVE)
+    const uint32_t label = Be32(r), group = Be32(r + 0x18);
+    const bool live = group == 1 && label == 0xA02E;                                    // (main menu, Xbox LIVE)
+    const bool mods = group == 0x11 && (label == 0x0FA0B200 || label == 0x0FA0B201);  // (OPTIONS: BACKGROUNDS, WEAPONS)
+    if ((live || mods) && !(r[0x41] & 1)) r[0x41] |= 1, ++hidden;
   }
   if (!hidden) return;
   SetBe32(table + 8, Be32(table + 8) - hidden);
-  REXLOG_INFO("[svr2011] anthology: the main menu's Xbox LIVE row hidden (no online in this build)");
+  REXLOG_INFO("[svr2011] anthology: {} menu rows hidden (Xbox LIVE, BACKGROUNDS, WEAPONS: no online, no mods in this build)", hidden);
 }
 
 namespace {

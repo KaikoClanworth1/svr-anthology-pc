@@ -104,7 +104,7 @@ enum {
     /* Settings */
     ID_WINDOWED, ID_FULLSCREEN, ID_FULLSCREEN_EX, ID_RESOLUTION, ID_FRAMERATE, ID_RENDER_RES, ID_UPSCALE, ID_VSYNC,
     ID_SHOWFPS, ID_MSAA, ID_RENDERER, ID_PREPARE, ID_TEXTURES, ID_INPUT, ID_AUDIO, ID_MUTE, ID_PRIORITY, ID_LANGUAGE,
-    ID_UNLOCK_ALL, ID_MATCH_CAMERA, ID_DEFAULTS, ID_SAVE, ID_SETTINGS_STATUS,
+    ID_UNLOCK_ALL, ID_MATCH_CAMERA, ID_INFINITE_FIN, ID_LIGHT_BEAMS, ID_DEFAULTS, ID_SAVE, ID_SETTINGS_STATUS,
     /* Phone */
     ID_PHONE_INSTALL, ID_PHONE_CANCEL, ID_PHONE_PROGRESS, ID_PHONE_STATUS, ID_PHONE_FOLDERS,
     ID_UPDATE
@@ -512,6 +512,8 @@ static void settings_load(void)
         const int ci = toml_int("match_camera", 0);
         combo_set(ID_MATCH_CAMERA, ci >= 0 && ci <= 5 ? ci : 0);
     }
+    check(ID_INFINITE_FIN, toml_bool("infinite_finishers", 0));
+    check(ID_LIGHT_BEAMS, toml_bool("native_light_beams", 1));
     check(ID_SKIP_INTROS, toml_bool("skip_intros", 0));
     check(ID_SKIP_TRAINING, toml_bool("skip_training", 0));
 }
@@ -564,6 +566,8 @@ static void settings_save(void)
         const int ci = combo_sel(ID_MATCH_CAMERA);
         sprintf_s(v, sizeof v, "%d", ci >= 0 && ci <= 5 ? ci : 0); set_toml("match_camera", v);
     }
+    set_toml("infinite_finishers", checked(ID_INFINITE_FIN) ? "true" : "false");
+    set_toml("native_light_beams", checked(ID_LIGHT_BEAMS) ? "true" : "false");
     set_toml("online_enabled", "false");   /* (no online in this version) */
 }
 
@@ -574,7 +578,7 @@ static void settings_defaults(void)
     check(ID_VSYNC, 1); combo_set(ID_SHOWFPS, 1); combo_set(ID_MSAA, 0); combo_set(ID_RENDERER, 0);
     check(ID_PREPARE, 1); combo_set(ID_TEXTURES, 0); combo_set(ID_INPUT, 0); combo_set(ID_AUDIO, 0);
     check(ID_MUTE, 0); check(ID_PRIORITY, 0); combo_set(ID_LANGUAGE, 0); check(ID_UNLOCK_ALL, 1);
-    combo_set(ID_MATCH_CAMERA, 0);
+    combo_set(ID_MATCH_CAMERA, 0); check(ID_INFINITE_FIN, 0); check(ID_LIGHT_BEAMS, 1);
 }
 
 /* ---- Setup ---- */
@@ -1127,6 +1131,7 @@ static void build_window(void)
     h = add(PAGE_SETTINGS, L"ComboBox", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 476, 106, 232, 300, ID_UPSCALE);
     for (i = 0; i < (int)(sizeof k_upscale / sizeof k_upscale[0]); i++) combo_add(h, k_upscale[i]);
     add(PAGE_SETTINGS, L"Button", L"VSync (no tearing)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 140, 200, 24, ID_VSYNC);
+    add(PAGE_SETTINGS, L"Button", L"Arena light beams", BS_AUTOCHECKBOX | WS_TABSTOP, 240, 140, 200, 24, ID_LIGHT_BEAMS);
     h = add(PAGE_SETTINGS, L"ComboBox", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 476, 140, 232, 200, ID_SHOWFPS);
     combo_add(h, L"Overlay: off"); combo_add(h, L"Overlay: FPS (F2)"); combo_add(h, L"Overlay: full (F2)");
     add(PAGE_SETTINGS, L"Static", L"Anti-aliasing", SS_LEFT, 16, 176, 120, 20, 0);
@@ -1161,6 +1166,7 @@ static void build_window(void)
     combo_add(h, L"Camera: High"); combo_add(h, L"Camera: Low"); combo_add(h, L"Camera: Ramp");
     add(PAGE_SETTINGS, L"Button", L"Everything unlocked from the start (DLC stays)", BS_AUTOCHECKBOX | WS_TABSTOP,
         16, 466, 400, 24, ID_UNLOCK_ALL);
+    add(PAGE_SETTINGS, L"Button", L"Infinite finishers", BS_AUTOCHECKBOX | WS_TABSTOP, 476, 466, 232, 24, ID_INFINITE_FIN);
 
     add(PAGE_SETTINGS, L"Button", L"Restore defaults", BS_PUSHBUTTON | WS_TABSTOP, 0, 514, 170, 38, ID_DEFAULTS);
     add(PAGE_SETTINGS, L"Static", L"", SS_LEFT | SS_NOPREFIX, 186, 524, 330, 22, ID_SETTINGS_STATUS);

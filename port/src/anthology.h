@@ -6,8 +6,8 @@
 //
 // The build has no mods (no_mods.h is always on), no texture packs and no
 // online. The port's changes to string.pac and menu.pac (game_files.cpp) are
-// made to copies in UserData\Anthology, and only when the Anthology's file is
-// still the original game's (otherwise the Anthology's own is used as it is).
+// made to copies in UserData\Anthology: string.pac only when it is still the
+// original game's, menu.pac when its menu table is (otherwise the Anthology's own is used as it is).
 #pragma once
 
 #include <cstdint>
@@ -53,7 +53,7 @@ void SetAnthologyMenuPac(const std::filesystem::path& file);
 void InstallAnthology(rex::memory::Memory* memory);
 
 // The game's menu table as it is read (match_types.cpp, sub_82BAA6E8): the
-// main menu's Xbox LIVE row hidden - no online in this build.
+// main menu's Xbox LIVE row hidden - no online in this build - and OPTIONS' BACKGROUNDS and WEAPONS (no mods).
 void HideOnlineRows(uint8_t* table, uint32_t size);
 
 // Online, texture packs: off in this build (after the settings are loaded).

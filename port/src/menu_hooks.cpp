@@ -92,10 +92,12 @@ constexpr uint32_t kOptionsGroup = 0x11;       // MY WWE -> OPTIONS
 constexpr uint32_t kControlsRow = 5;           // its 6th entry (after CHEAT CODES)
 constexpr uint32_t kGraphicsRow = 6;           // after CONTROLS
 constexpr uint32_t kLanguageRow = 7;           // after GRAPHICS
-constexpr uint32_t kBackgroundsRow = 8;        // after LANGUAGE
-constexpr uint32_t kWeaponsRow = 9;            // after BACKGROUNDS
-constexpr uint32_t kReportRow = 10;            // after WEAPONS (match_types.cpp adds it)
-constexpr uint32_t kExitRow = 7;               // main menu: after SHOP (row 6)
+// (the Anthology build hides BACKGROUNDS, WEAPONS and the main menu's Xbox LIVE - HideOnlineRows: the rows after move up)
+constexpr uint32_t kNoRow = 0xFFFF;
+constexpr uint32_t kBackgroundsRow = svr2011::kAnthology ? kNoRow : 8;  // after LANGUAGE
+constexpr uint32_t kWeaponsRow = svr2011::kAnthology ? kNoRow : 9;      // after BACKGROUNDS
+constexpr uint32_t kReportRow = svr2011::kAnthology ? 8 : 10;           // after WEAPONS (match_types.cpp adds it)
+constexpr uint32_t kExitRow = svr2011::kAnthology ? 6 : 7;              // main menu: after SHOP
 // Main-menu object fields (sub_82447210 and friends).
 constexpr uint32_t kMenuGroup = 380;   // current group (< 1000) or screen id
 constexpr uint32_t kMenuCursor = 360;  // cursor row within the group
