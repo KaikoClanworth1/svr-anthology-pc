@@ -3095,10 +3095,81 @@ namespace {
 // its base's.
 constexpr uint32_t kCaeTemplateCaller = 0x82879CF4;
 REX_EXTERN(__imp__sub_82883A10);
+REX_EXTERN(__imp__sub_82883A68);
+REX_EXTERN(__imp__sub_828C3318);
+REX_EXTERN(sub_828B6950);
+
+// A superstar whose template is there but names no scene (SVR Anthology's ENEX/BIN: 203 of his roster's ids have
+// parts like 0 / 200 / 400 / 600 / 800 - report 3ed063, ids 59 and 106), or who has none (his 274), backs out of the
+// editor the same way. ctx.r3 = the record found (id, x, 5 parts from +4; 0: none), in = the call's arguments (the
+// list, the id). A record whose five parts all are in the scenes' lists (sub_82883A68(list, scene, part)) is kept;
+// else his own entrance's five parts when they are listed, else the game's generic template of his gender (1000 /
+// 1001, what a Created Superstar starts from). Test aid SVR2011_TEST_CAE_STOCK_TEMPLATE=1: the game's own answer.
+namespace {
+void CaeUsableTemplate(PPCContext& ctx, uint8_t* base, const PPCContext& in) {
+  static const bool stock = std::getenv("SVR2011_TEST_CAE_STOCK_TEMPLATE") != nullptr;
+  if (stock || !g_memory) return;
+  const uint32_t list = in.r3.u32, id = in.r4.u32;
+  auto listed = [&](uint32_t scene, uint32_t part) {
+    PPCContext c = in;
+    c.r3.u64 = list, c.r4.u64 = scene, c.r5.u64 = part;
+    __imp__sub_82883A68(c, base);
+    return c.r3.u32 != 0;
+  };
+  auto part_of = [&](uint32_t rec, uint32_t k) { return uint32_t(base[rec + 4 + k * 2]) << 8 | base[rec + 5 + k * 2]; };
+  auto usable = [&](uint32_t rec) {
+    for (uint32_t k = 0; k < 5; ++k)
+      if (const uint32_t p = part_of(rec, k); p < 10000 || !listed(k, p)) return false;
+    return true;
+  };
+  const uint32_t found = ctx.r3.u32;
+  if (found && usable(found)) return;
+
+  static uint32_t scratch = 0;  // guest: the defaults asked for (16 bytes), then the record made (16)
+  if (!scratch && !(scratch = g_memory->SystemHeapAlloc(32, 0x10))) return;
+  std::memset(base + scratch, 0, 32);
+  PPCContext d = in;
+  d.r3.u64 = scratch, d.r4.u64 = id;
+  __imp__sub_828C3318(d, base);  // {entrance, champion, movie, music, multi-title}
+  const uint32_t own = (uint32_t(base[scratch]) << 8 | base[scratch + 1]) % 1000;
+  bool own_listed = own != 0;
+  for (uint32_t k = 0; own_listed && k < 5; ++k) own_listed = listed(k, 10000 + 1000 * k + own);
+  uint32_t rec = 0;
+  if (own_listed) {
+    rec = scratch + 16;
+    base[rec] = uint8_t(id >> 8), base[rec + 1] = uint8_t(id);
+    for (uint32_t k = 0; k < 5; ++k) {
+      const uint32_t p = 10000 + 1000 * k + own;
+      base[rec + 4 + k * 2] = uint8_t(p >> 8), base[rec + 5 + k * 2] = uint8_t(p);
+    }
+    base[rec + 14] = base[rec + 15] = 0xFF;
+  } else {
+    PPCContext g = in;
+    g.r3.u64 = id;
+    sub_828B6950(g, base);
+    PPCContext t = in;
+    t.r4.u64 = g.r3.u32 == 1 ? 1001 : 1000;
+    __imp__sub_82883A10(t, base);
+    if (t.r3.u32 && usable(t.r3.u32)) rec = t.r3.u32;
+  }
+  REXLOG_INFO("[svr2011] create an entrance: superstar {}'s template ({}) names no scene - {}", id,
+              found ? fmt::format("parts {} {} {} {} {}", part_of(found, 0), part_of(found, 1), part_of(found, 2),
+                                  part_of(found, 3), part_of(found, 4))
+                    : std::string("none"),
+              own_listed ? fmt::format("his own entrance {} instead", own)
+              : rec      ? fmt::format("the game's generic one instead (his entrance {} isn't in the lists)", own)
+                         : std::string("no other either"));
+  if (rec) ctx.r3.u64 = rec;
+}
+}  // namespace
+
 REX_HOOK_RAW(sub_82883A10) {
   const Mod* m = uint32_t(ctx.lr) == kCaeTemplateCaller ? ModOf(ctx.r4.u32) : nullptr;
   if (!m) {
+    const bool cae = uint32_t(ctx.lr) == kCaeTemplateCaller;
+    const auto in = ctx;
     __imp__sub_82883A10(ctx, base);
+    if (cae) CaeUsableTemplate(ctx, base, in);
     return;
   }
   const auto in = ctx;
