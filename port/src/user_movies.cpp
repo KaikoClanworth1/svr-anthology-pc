@@ -8,6 +8,7 @@
 // Custom Movies\ids.txt ("<id><TAB><file>") so a saved entrance keeps its
 // movie when other movies are added or removed.
 #include "user_movies.h"
+#include "anthology.h"
 #include "cae_steps.h"
 
 #include "hd_movies.h"
@@ -263,7 +264,9 @@ REX_HOOK_RAW(sub_8287DFD0) {
     const uint32_t items = Rd32(base, table + (category + 30) * 4);
     movies = items && Rd16(base, table + (category + 96) * 2) > 1 && Rd16(base, items + 6) == kNoneId;
   }
+  svr2011::AnthologyEntranceList(true);  // (the names of these lists: anthology.h)
   __imp__sub_8287DFD0(ctx, base);
+  svr2011::AnthologyEntranceList(false);
   {  // (the other filler of this hook: the MODS rows of the entrance motion lists)
     const auto r3 = ctx.r3;
     svr2011::CaeModRows(ctx, base, list, category);

@@ -56,6 +56,13 @@ void InstallAnthology(rex::memory::Memory* memory);
 // main menu's Xbox LIVE row hidden - no online in this build - and OPTIONS' BACKGROUNDS and WEAPONS (no mods).
 void HideOnlineRows(uint8_t* table, uint32_t size);
 
+// The names Yumboy11 wrote in the English text only (entrances, themes, movies, arenas, superstars): the other languages'
+// tables have nothing there, or the original's "SUPERSTAR 04". `text` = the string the game found for `id` (0 or `missing`:
+// none); the English name's guest string where his is the only name there is, else 0. In a CREATE AN ENTRANCE list
+// (AnthologyEntranceList(true) while it is filled) its own table's names. Report 239faf.
+uint32_t AnthologyName(uint8_t* base, uint32_t id, uint32_t text, uint32_t missing);
+void AnthologyEntranceList(bool filling);
+
 // Online, texture packs: off in this build (after the settings are loaded).
 void ForceAnthologySettings();
 

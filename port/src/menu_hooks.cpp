@@ -608,7 +608,10 @@ REX_HOOK_RAW(sub_82153EF8) {
     }
     return;
   }
+  const uint32_t id = ctx.r4.u32;
   __imp__sub_82153EF8(ctx, base);
+  if (svr2011::kAnthology)  // (anthology.h; 0x82E3CD34: the buffer the game writes a missing string's stand-in to)
+    if (const uint32_t s = svr2011::AnthologyName(base, id, ctx.r3.u32, 0x82E3CD34)) ctx.r3.u64 = s;
 }
 
 namespace svr2011 {

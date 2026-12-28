@@ -47,6 +47,11 @@ Port-side fix that came with A2 (not a change of his): the native renderer took 
 be at a fixed address (0xAD977E80); the larger heap moves it (0xAD96FE80). The device is now taken from
 the game's own device calls (native_renderer.cpp NoteDevice).
 
+Port-side addition (not a change of his): his names (entrances, movies, themes, arenas) are only in the English
+tables of his `string.pac`. The other eight languages have blank rows there, or the original's "SUPERSTAR 04". The
+port reads his English names once and uses them where a language has nothing or that stand-in (anthology.cpp
+AnthologyName, from the string look-up and CREATE AN ENTRANCE's list filler). His file is only read. Report 239faf.
+
 ## Not redone (yet)
 
 Changes found in his program that the port does not do, because nothing has needed them so far. Each

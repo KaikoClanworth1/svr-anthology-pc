@@ -9,14 +9,19 @@
 #include <rex/system/xmemory.h>
 
 #include "generated/default/svr2011_init.h"
+#include "../modmaker/svrfmt/pac.h"
 #include "thread_cpu.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <fmt/format.h>
@@ -215,6 +220,114 @@ void InstallAnthology(rex::memory::Memory* memory) {
       LogGuestStacks();
     }).detach();
   }
+}
+
+namespace {
+thread_local bool t_entrance_list = false;
+
+struct HisNames {
+  std::unordered_map<uint32_t, uint32_t> blank;    // id -> guest string: nothing in the original's English either
+  std::unordered_map<uint32_t, uint32_t> renamed;  // ... "SUPERSTAR 04" there
+  std::unordered_map<uint32_t, uint32_t> entrance;  // CREATE AN ENTRANCE's table (0500), whatever the others say
+};
+
+// "SUPERSTAR 04", "TAG LEGEND 04", "ARENA 50": the original's stand-in names.
+bool StandIn(const std::string& s) {
+  const size_t n = s.size();
+  if (n < 6 || s[n - 3] != ' ' || !std::isdigit(uint8_t(s[n - 2])) || !std::isdigit(uint8_t(s[n - 1]))) return false;
+  static const std::set<std::string> kinds{"SUPERSTAR", "DIVA", "LEGEND", "TAG", "TRIO", "MIXED TAG", "TAG LEGEND", "ARENA"};
+  return kinds.count(s.substr(0, n - 3)) != 0;
+}
+
+// string.pac: SDB entries "GGLL" (GG the group, 00-10 the menus'; LL the language, 00 his English, 01 the untouched one),
+// each a PACH of tables {0, count, ...; count x {offset, length, id, 0}; the texts}.
+HisNames ReadNames() {
+  HisNames out;
+  const auto file = GameDataFolder() / "pac" / "string.pac";
+  std::ifstream f(file, std::ios::binary | std::ios::ate);
+  const uint64_t size = f ? uint64_t(f.tellg()) : 0;
+  svrfmt::Bytes head(0x4000);
+  std::vector<svrfmt::EpacRow> rows;
+  f.seekg(0);
+  if (size < head.size() || !f.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size())) ||
+      !svrfmt::EpacTable(head, size, rows)) {
+    REXLOG_WARN("[svr2011] anthology: {} not read - no names for the other languages", file.string());
+    return out;
+  }
+  std::map<uint32_t, std::set<std::string>> his, theirs;  // id -> its texts in all the groups
+  std::map<uint32_t, std::string> his_cae, their_cae;     // group 05's
+  for (const auto& r : rows) {
+    if (r.group != "SDB " || r.name.size() < 4 || r.name >= "5000") continue;
+    const std::string lang = r.name.substr(2, 2);
+    if (lang != "00" && lang != "01") continue;
+    svrfmt::Bytes d(r.size);
+    std::vector<svrfmt::PachEntry> tables;
+    f.seekg(std::streamoff(r.offset));
+    if (!f.read(reinterpret_cast<char*>(d.data()), std::streamsize(d.size())) || !svrfmt::PachRead(d, tables)) {
+      f.clear();
+      continue;
+    }
+    const bool cae = r.name.compare(0, 2, "05") == 0;
+    for (const auto& t : tables) {
+      const svrfmt::Bytes& b = t.data;
+      const uint64_t n = b.size() >= 8 ? svrfmt::Le32(&b[4]) : 0;
+      if (8 + n * 16 > b.size()) continue;
+      for (uint64_t i = 0; i < n; ++i) {
+        const uint32_t at = svrfmt::Le32(&b[8 + i * 16]), id = svrfmt::Le32(&b[8 + i * 16 + 8]);
+        if (at >= b.size()) continue;
+        const char* p = reinterpret_cast<const char*>(&b[at]);
+        const std::string s(p, strnlen(p, b.size() - at));
+        (lang == "00" ? his : theirs)[id].insert(s);
+        if (cae) (lang == "00" ? his_cae : their_cae)[id] = s;
+      }
+    }
+  }
+  std::map<std::string, uint32_t> at;  // text -> its place in the block below
+  std::string block;
+  auto place = [&](const std::string& s) {
+    const auto [it, added] = at.try_emplace(s, uint32_t(block.size()));
+    if (added) block.append(s.c_str(), s.size() + 1);
+    return it->second;
+  };
+  for (const auto& [id, texts] : his) {
+    bool stand_in = false, own = false;
+    if (const auto o = theirs.find(id); o != theirs.end())
+      for (const auto& s : o->second) {
+        if (StandIn(s)) stand_in = true;
+        else if (!s.empty()) own = true;  // (a text of the original's: the translation stays)
+      }
+    if (own) continue;
+    const std::string* name = nullptr;
+    int names = 0;
+    for (const auto& s : texts)
+      if (!s.empty() && !StandIn(s)) name = &s, ++names;
+    if (!stand_in && id < 8000 && texts.count("")) continue;  // (517, 1000, 2000: blank on purpose in his other groups)
+    if (names == 1) (stand_in ? out.renamed : out.blank)[id] = place(*name);  // (two names: only his own group knows)
+  }
+  for (const auto& [id, s] : his_cae)
+    if (const auto o = their_cae.find(id); !s.empty() && (o == their_cae.end() || o->second != s)) out.entrance[id] = place(s);
+  const uint32_t guest = block.empty() ? 0 : g_memory->SystemHeapAlloc(uint32_t(block.size()));
+  if (!guest) return {};
+  std::memcpy(g_memory->TranslateVirtual<char*>(guest), block.data(), block.size());
+  for (auto* m : {&out.blank, &out.renamed, &out.entrance})
+    for (auto& [id, a] : *m) a += guest;
+  REXLOG_INFO("[svr2011] anthology: names of his English text for the other languages: {} blank, {} renamed, {} in CREATE AN "
+              "ENTRANCE", out.blank.size(), out.renamed.size(), out.entrance.size());
+  return out;
+}
+}  // namespace
+
+void AnthologyEntranceList(bool filling) { t_entrance_list = filling; }
+
+uint32_t AnthologyName(uint8_t* base, uint32_t id, uint32_t text, uint32_t missing) {
+  if (!kAnthology || !g_memory) return 0;
+  static const HisNames names = ReadNames();
+  if (t_entrance_list)
+    if (const auto it = names.entrance.find(id); it != names.entrance.end()) return it->second;
+  if (const auto it = names.renamed.find(id); it != names.renamed.end()) return it->second;
+  if (text && text != missing && base[text]) return 0;
+  const auto it = names.blank.find(id);
+  return it != names.blank.end() ? it->second : 0;
 }
 
 }  // namespace svr2011
