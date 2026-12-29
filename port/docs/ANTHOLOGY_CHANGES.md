@@ -58,6 +58,32 @@ of the friendship table, and the weekly update wrote over the data behind it: a 
 335eb8, ef3bc1 and 239faf. The port gives those pairs no friendship or rivalry (superstar_mods.cpp, sub_825AD850), and
 the check that breaks teams up leaves them together (sub_825AF998). They all stay in Universe.
 
+### Universe places: two open faults (29 December 2026; read, not run)
+
+From the code and the saves of five reports (day 84 or 126, barely played). The guard above cures neither.
+
+**A. Places from 150 up.** Universe has 150 places. 108 selectable superstars have an id from 150 up as their place.
+- Friendships: the pair index `a * (299 - a) / 2 + b - 1` runs into the next rows for b >= 150. 34,546 of the 36,568
+  selectable pairs share their byte with another pair (at most 24 on one), also 7,996 of the 9,453 pairs without an
+  added superstar in them. Seen: The Usos and London & Kendrick are one byte, Undertaker / Kane and The Rock /
+  Triple H too. A feud can so wear down a team of others until `sub_825C2408` breaks it up.
+- Points: the 24-byte entry at `P + 16 + 24 * place` lies in the pair table, on the rows of created superstars 0-30.
+  Seen: a friendship of 50 read as points - Daivari (269) and Ken Shamrock (245) 12,800 world, Kid Kash (193) 12,800
+  and Viscera (300) 12,850 mid-card; the limit is 998. By the code: the Monday snapshot (`sub_825AE858`) writes Tony
+  Chimel's (188) stored rating over the Dudebusters' friendship (created 44 and 6), and a new created superstar's
+  cleared row (`sub_825AECE8`) clears points of added ones.
+- 99 of the 108 have no points in those saves. That is their starting data, not this fault.
+
+**B. Two superstars in one place.** 25 downloaded superstars have ids 70-149, the disc superstars' places. 17 of them
+share a place with a selectable disc superstar: 105/205, 106/208, 108/219, 109/224, 111/251, 113/262, 114/263, 116/267,
+119/272, 120/275, 121/276, 124/279, 129/290, 130/291, 133/294, 134/295, 136/305. They have the same points, friends and
+enemies, and no friendship with each other. The other 8 (138, 140, 141, 142, 144, 146, 148, 149) are alone in theirs.
+
+**Proposed, not started (waits for the user):** the side table of superstar mods (`universe_mods.cpp`) for the 108 and
+for the downloaded one of each of the 17 pairs, keyed by id. `SaveData.dat` keeps its format. A save without the side
+file: the present values are copied, points above 998 become 0. Values already mixed cannot be told apart. To run: an
+old save, a new one, a reset, save and load. Not read yet: what a reset fills in after clearing the tables.
+
 ## Not redone (yet)
 
 Changes found in his program that the port does not do, because nothing has needed them so far. Each
