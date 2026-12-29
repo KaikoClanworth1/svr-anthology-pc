@@ -6456,6 +6456,34 @@ uint32_t PairTable(const PPCContext& ctx, uint8_t* base) {
 }
 }  // namespace
 REX_EXTERN(__imp__sub_825AD850);
+namespace {
+// The pair table is 11,325 bytes. The Anthology's saves mark 108 selectable superstars with ids from 150 up as
+// downloaded, sub_825B7660 gives such a superstar's id as the place, and two high places make an index past the
+// table's end (up to 11,493). The weekly relationship pass (sub_825C3D70) works on a copy on its stack with its
+// caller's saved registers right after it: the points went into those, and Universe crashed on the next card
+// (lr 825AC6F8, reports 335eb8, ef3bc1, 239faf). Such a pair has no friendship: -1, which all 7 callers handle.
+constexpr int32_t kPairTableSize = 11325;
+bool PairPastTable(PPCContext& ctx, uint8_t* base, uint32_t a, uint32_t b) {  // (ctx is left as it was)
+  if (ModOf(a) || ModOf(b)) return false;
+  const auto saved = ctx;
+  ctx.r3.u64 = a, ctx.r4.u64 = b;
+  __imp__sub_825AD850(ctx, base);
+  const int32_t index = int32_t(ctx.r3.u32);
+  ctx = saved;
+  return index >= kPairTableSize;
+}
+}  // namespace
+REX_EXTERN(__imp__sub_825AF998);
+// (table object, id, id) -> friendship level, -5 to 5. The team break-up (sub_825C2408, its one call here) takes out
+// a member without a teammate at level 2 or above: a pair that has no room in the table could never get there, so it
+// answers 2 for them and they keep their team (Nikolai Volkoff & Iron Sheik).
+REX_HOOK_RAW(sub_825AF998) {
+  if (uint32_t(ctx.lr) == 0x825C254C && PairPastTable(ctx, base, ctx.r4.u32, ctx.r5.u32)) {
+    ctx.r3.u64 = 2;
+    return;
+  }
+  __imp__sub_825AF998(ctx, base);
+}
 REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the caller's table, -1: none
   const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
   if (ModOf(a) || ModOf(b)) {
@@ -6481,6 +6509,14 @@ REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the c
     return;
   }
   __imp__sub_825AD850(ctx, base);
+  if (const int32_t index = int32_t(ctx.r3.u32); index >= kPairTableSize) {
+    static bool said = false;
+    if (!said) {
+      said = true;
+      REXLOG_INFO("[svr2011] universe: superstars {} and {} have no room in the friendship table (index {} of {}) - no friendship for such pairs (said once)", a, b, index, kPairTableSize);
+    }
+    ctx.r3.u64 = uint64_t(int64_t(-1));
+  }
 }
 REX_EXTERN(__imp__sub_825B6C60);
 REX_HOOK_RAW(sub_825B6C60) {  // Universe's reset (its tables cleared): the mods' side table too

@@ -52,6 +52,12 @@ tables of his `string.pac`. The other eight languages have blank rows there, or 
 port reads his English names once and uses them where a language has nothing or that stand-in (anthology.cpp
 AnthologyName, from the string look-up and CREATE AN ENTRANCE's list filler). His file is only read. Report 239faf.
 
+**Universe's friendship table.** (Not tested in a game yet.) His saves mark 108 superstars with ids from 150 up as
+downloaded, and the game then uses the id as the place in Universe. Two such superstars can make a pair past the end
+of the friendship table, and the weekly update wrote over the data behind it: a potential cause of the crash in reports
+335eb8, ef3bc1 and 239faf. The port gives those pairs no friendship or rivalry (superstar_mods.cpp, sub_825AD850), and
+the check that breaks teams up leaves them together (sub_825AF998). They all stay in Universe.
+
 ## Not redone (yet)
 
 Changes found in his program that the port does not do, because nothing has needed them so far. Each
