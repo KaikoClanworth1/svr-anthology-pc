@@ -6390,8 +6390,10 @@ REX_HOOK_RAW(sub_825B75A8) {  // (id, need owned) -> in Universe
 }
 REX_EXTERN(__imp__sub_825B7660);
 namespace {
-int64_t UniversePlace(PPCContext& ctx, uint8_t* base, uint32_t id) {  // (any id: the game's place, a mod's side one)
-  if (ModOf(id)) return svr2011::UniverseModPlace(base, id);
+// In Universe's side table: a mod, or one of the Anthology's own superstars whose place would not be his (universe_mods.h).
+bool InSideTable(const uint8_t* base, uint32_t id) { return ModOf(id) || svr2011::UniverseOwnIn(base, id); }
+int64_t UniversePlace(PPCContext& ctx, uint8_t* base, uint32_t id) {  // (any id: the game's place, a side one)
+  if (InSideTable(base, id)) return svr2011::UniverseModPlace(base, id);
   const auto saved = ctx;
   ctx.r3.u64 = id;
   __imp__sub_825B7660(ctx, base);
@@ -6401,7 +6403,7 @@ int64_t UniversePlace(PPCContext& ctx, uint8_t* base, uint32_t id) {  // (any id
 }
 }  // namespace
 REX_HOOK_RAW(sub_825B7660) {  // (id) -> Universe place, -1: none
-  if (ModOf(ctx.r3.u32)) {
+  if (InSideTable(base, ctx.r3.u32)) {
     ctx.r3.u64 = uint64_t(svr2011::UniverseModPlace(base, ctx.r3.u32));
     return;
   }
@@ -6461,10 +6463,11 @@ namespace {
 // downloaded, sub_825B7660 gives such a superstar's id as the place, and two high places make an index past the
 // table's end (up to 11,493). The weekly relationship pass (sub_825C3D70) works on a copy on its stack with its
 // caller's saved registers right after it: the points went into those, and Universe crashed on the next card
-// (lr 825AC6F8, reports 335eb8, ef3bc1, 239faf). Such a pair has no friendship: -1, which all 7 callers handle.
+// (lr 825AC6F8, reports 335eb8, ef3bc1, 239faf). Those superstars are in the side table now (UniverseOwnIn), so this
+// is only for a pair left outside it: no friendship, -1, which all 7 callers handle.
 constexpr int32_t kPairTableSize = 11325;
 bool PairPastTable(PPCContext& ctx, uint8_t* base, uint32_t a, uint32_t b) {  // (ctx is left as it was)
-  if (ModOf(a) || ModOf(b)) return false;
+  if (InSideTable(base, a) || InSideTable(base, b)) return false;  // (they have their own bytes)
   const auto saved = ctx;
   ctx.r3.u64 = a, ctx.r4.u64 = b;
   __imp__sub_825AD850(ctx, base);
@@ -6486,7 +6489,8 @@ REX_HOOK_RAW(sub_825AF998) {
 }
 REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the caller's table, -1: none
   const uint32_t a = ctx.r3.u32, b = ctx.r4.u32;
-  if (ModOf(a) || ModOf(b)) {
+  const bool side_a = InSideTable(base, a), side_b = InSideTable(base, b);
+  if (side_a || side_b) {
     const uint32_t lr = uint32_t(ctx.lr);
     const uint32_t table = lr >= 0x825AD8E0 && lr < 0x825AFA00 ? PairTable(ctx, base) : 0;
     if (!table) {  // (a caller not known: no pair - -1, the game's own answer for a pair without a rivalry)
@@ -6500,7 +6504,7 @@ REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the c
       ctx.r3.u64 = uint64_t(int64_t(-1));
       return;
     }
-    const int64_t pa = ModOf(a) ? 0 : UniversePlace(ctx, base, a), pb = ModOf(b) ? 0 : UniversePlace(ctx, base, b);
+    const int64_t pa = side_a ? 0 : UniversePlace(ctx, base, a), pb = side_b ? 0 : UniversePlace(ctx, base, b);
     // (the weekly relationship pass's working copy lives in sub_825C3D70's stack frame, just above this call's
     // stack pointer: universe_mods.h)
     const uint32_t sp = ctx.r1.u32;
@@ -6520,8 +6524,9 @@ REX_HOOK_RAW(sub_825AD850) {  // (id, id) -> the pair's rivalry index from the c
 }
 REX_EXTERN(__imp__sub_825B6C60);
 REX_HOOK_RAW(sub_825B6C60) {  // Universe's reset (its tables cleared): the mods' side table too
+  const uint32_t block = ctx.r3.u32;
   __imp__sub_825B6C60(ctx, base);
-  svr2011::UniverseModsReset();
+  svr2011::UniverseModsReset(base, block);
 }
 REX_EXTERN(__imp__sub_82589198);
 REX_HOOK_RAW(sub_82589198) {

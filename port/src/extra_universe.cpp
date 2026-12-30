@@ -3745,7 +3745,7 @@ REX_HOOK_RAW(sub_827319B0) {
 // lines; `this` is only used for this + 4 = the Universe block. sub_825B7660(id) is a superstar's place (-1 none);
 // a place's entry is 24 bytes from the block's +16, with the points for class 0 world at +0, 1 tag at +4, 2
 // mid-card at +2, 3 women's at +6 (UNIVERSE.md 3.1).
-REX_EXTERN(__imp__sub_825B7660);
+REX_EXTERN(sub_825B7660);
 namespace svr2011 {
 namespace {
 std::string RosterNameOf(uint8_t* base, uint32_t id) {
@@ -3770,14 +3770,19 @@ std::string ExtraUniverseChampionNames(uint8_t* base, int title) {
   return names;
 }
 namespace {
-int PlaceOf(PPCContext& ctx, uint8_t* base, int id) {
+// A superstar's place entry, null for none. Through the hook (superstar_mods.cpp): one in the side table
+// (universe_mods.h) has a virtual place that only a 32-bit sum takes to his entry.
+uint8_t* EntryOf(PPCContext& ctx, uint8_t* base, int id) {
+  const uint32_t save = Rd32(base + kSavePtr);
+  if (!save) return nullptr;
   const PPCContext was = ctx;
   ctx.r1.u64 = was.r1.u64 - 1024;
   ctx.r3.u64 = uint32_t(id);
-  __imp__sub_825B7660(ctx, base);
+  sub_825B7660(ctx, base);
   const int place = ctx.r3.s32;
   ctx = was;
-  return place;
+  if (place < 0 || (place >= 150 && place < 512)) return nullptr;  // (an id for a place: not in the side table)
+  return base + uint32_t(save + kUniverse + 16 + uint32_t(place) * 24);
 }
 }  // namespace
 
@@ -3856,10 +3861,10 @@ bool ExtraUniverseRankSwap(void* guest_context, uint8_t* base, int title, const 
   if (cls != 0 && cls != 2 && !(title == 7 || title == 11)) return false;
   const uint32_t at = cls == 0 ? 0u : cls == 2 ? 2u : 6u;  // (world, mid-card, women's)
   PPCContext& ctx = *static_cast<PPCContext*>(guest_context);
-  const int pu = PlaceOf(ctx, base, upper.id), pl = PlaceOf(ctx, base, lower.id);
-  if (pu < 0 || pl < 0 || pu >= 150 || pl >= 150) return false;
-  uint8_t* eu = base + save + kUniverse + 16 + uint32_t(pu) * 24 + at;
-  uint8_t* el = base + save + kUniverse + 16 + uint32_t(pl) * 24 + at;
+  uint8_t* eu = EntryOf(ctx, base, upper.id);
+  uint8_t* el = EntryOf(ctx, base, lower.id);
+  if (!eu || !el) return false;
+  eu += at, el += at;
   int high = eu[0] << 8 | eu[1], low = el[0] << 8 | el[1];
   if (high < low) std::swap(high, low);
   if (high == low) {  // (a tie: one point apart, inside 1-998)
@@ -4414,10 +4419,8 @@ namespace {
 // and none of the world's or mid-card's (seen in the test save: every diva w0 m0 f>0, every man f0). A place never
 // used holds 500 / 600 / 600 / 0: a man.
 bool IsWoman(PPCContext& ctx, uint8_t* base, int id) {
-  uint8_t* p = Block(base);
-  const int place = p ? PlaceOf(ctx, base, id) : -1;
-  if (place < 0 || place >= 150) return false;
-  const uint8_t* e = p + 16 + uint32_t(place) * 24;
+  const uint8_t* e = Block(base) ? EntryOf(ctx, base, id) : nullptr;
+  if (!e) return false;
   auto points = [&](uint32_t at) { return int(e[at] << 8 | e[at + 1]); };
   return points(6) > 0 || (points(0) == 0 && points(2) == 0);
 }
@@ -5317,9 +5320,9 @@ std::vector<ExtraRank> ExtraUniverseDivisionRanking(void* guest_context, uint8_t
   PPCContext& ctx = *static_cast<PPCContext*>(guest_context);
   for (const int id : members) {
     if (id == h0 || id == h1) continue;
-    const int place = PlaceOf(ctx, base, id);
-    if (place < 0 || place >= 150) continue;
-    const uint8_t* e = p + 16 + uint32_t(place) * 24 + at;
+    const uint8_t* e = EntryOf(ctx, base, id);
+    if (!e) continue;
+    e += at;
     ExtraRank r;
     r.id = id, r.points = e[0] << 8 | e[1], r.value = r.points;
     r.name = RosterNameOf(base, uint32_t(id));

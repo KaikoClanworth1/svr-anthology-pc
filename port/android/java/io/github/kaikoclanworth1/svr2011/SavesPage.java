@@ -260,6 +260,8 @@ final class SavesPage {
                 if (replacing) FileOps.backup(" (before import)");
                 for (int i = 0; i < uris.size(); i++) {
                     FileOps.copyIn(a_.getContentResolver(), uris.get(i), new File(FileOps.saves(), names.get(i)));
+                    // (SvR Anthology's Universe data beside the replaced main save - src/universe_mods.cpp - isn't the new one's)
+                    if (names.get(i).equalsIgnoreCase("SaveData.dat")) new File(FileOps.saves(), ".universe/anthology.bin").delete();
                 }
                 result[0] = "Imported " + uris.size() + " file" + (uris.size() == 1 ? "" : "s") + ".";
             } catch (IOException e) {

@@ -885,12 +885,14 @@ static void install_dlc(const WCHAR *src, const WCHAR *out_dlc, int only_missing
 
 static int install_saves_dlc(const WCHAR *his, const WCHAR *dest, int *saves, int *dlc, int *skipped)
 {
-    WCHAR src[MAX_PATH], out_saves[MAX_PATH], out_dlc[MAX_PATH];
+    WCHAR src[MAX_PATH], out_saves[MAX_PATH], out_dlc[MAX_PATH], universe[MAX_PATH];
     *saves = *dlc = *skipped = 0;
     if (!join(src, his, L"XENIA INSTALL ME") || !dir_exists(src) || !join(out_saves, dest, L"Saves") ||
         !join(out_dlc, dest, L"DLC"))
         return 0;
     *saves = stfs_import_saves(src, out_saves, skipped);
+    /* (the Universe data beside the replaced save - src/universe_mods.cpp - isn't the new save's) */
+    if (*saves > 0 && join(universe, out_saves, L".universe\\anthology.bin")) DeleteFileW(universe);
     install_dlc(src, out_dlc, 0, dlc, skipped);
     return 1;
 }

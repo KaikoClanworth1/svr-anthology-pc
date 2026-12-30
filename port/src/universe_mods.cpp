@@ -14,6 +14,13 @@
 // Saves\.universe\mods.bin (a dot folder, as .logos: a file of its own in Saves is taken for a save and gets a
 // header), keyed by mod folder: read after a save is loaded, written when the game writes
 // SaveData.dat (its time changes), cleared on Universe's reset. A save without the file: cleared.
+//
+// SvR Anthology (it has no mods) keeps some of its own superstars here: its saves mark superstars past the disc list as
+// downloaded, and sub_825B7660 answers a downloaded one's id as the place. From 150 up that is past the 150 places
+// (their points lay on created superstars' friendships, their pairs on other pairs), and most ids below 150 are a disc
+// superstar's place too (the two shared points and friends). So all of them get side entries keyed "#<id>", in
+// Saves\.universe\anthology.bin; an id that file doesn't have (an older version's save) starts with what the save holds
+// for it, points past the game's limit as 0. docs/ANTHOLOGY_CHANGES.md, "Universe places".
 #include "universe_mods.h"
 
 #include <algorithm>
@@ -32,6 +39,8 @@
 #include <rex/logging.h>
 #include <rex/system/xmemory.h>
 
+#include "anthology.h"
+#include "big_roster.h"
 #include "frame_rate.h"
 #include "superstar_mods.h"
 
@@ -43,6 +52,7 @@ namespace fs = std::filesystem;
 constexpr uint32_t kSavePtr = 0x82E407B4, kUniverse = 0x364B4, kEntries = 16, kRivalry = 3616, kEntrySize = 24;
 // (317: the mod slots, superstar_mods.cpp - 137 pool ids + big_roster's 323-502)
 constexpr uint32_t kPlaces = 150, kMax = 317, kRow = kPlaces + kMax;
+constexpr int kPairTable = 11325;  // (the save's pair table, bytes)
 
 rex::memory::Memory* g_memory = nullptr;
 fs::path g_file;            // Saves\.universe\mods.bin
@@ -50,7 +60,8 @@ fs::path g_save;            // Saves\SaveData.dat
 uint32_t g_entries = 0;     // guest: kMax x 24 B (+ 8: placed so P + 16 and an entry are 8 apart)
 uint32_t g_shift = 0;       // the entries' start in that block (0-7)
 uint32_t g_rows = 0;        // guest: kMax x kRow rivalry bytes
-std::vector<uint32_t> g_ids;  // the mods, in their side order (SuperstarModIds)
+std::vector<uint32_t> g_ids;  // the mods (SuperstarModIds), or the Anthology's own (OwnId), in their side order
+std::array<int16_t, 512> g_index{};  // id -> its place in g_ids + 1, 0 none
 fs::file_time_type g_seen{};  // SaveData.dat's time last read or written
 bool g_loaded = false;        // a save was loaded this run (or there was none at start: a new one may come)
 bool g_fresh = false;         // Fresh() has looked at the mods' entries since the last clear / read
@@ -62,11 +73,26 @@ uint32_t P(uint8_t* base) {
   return save ? save + kUniverse : 0;
 }
 
-int Index(uint32_t id) {
-  for (size_t i = 0; i < g_ids.size(); ++i)
-    if (g_ids[i] == id) return int(i);
-  return -1;
+int Index(uint32_t id) { return id < g_index.size() ? g_index[id] - 1 : -1; }
+
+// The Anthology's ids whose place as a downloaded superstar (the id) isn't theirs: a disc superstar's (70-149: 105 is
+// also the disc's 205's, 126 also 282's) or past the 150. Which of them are downloaded differs between his saves (135
+// in most, 147 in one with 126, 128 and 147 too), so OwnIn asks the record. 50-69 are the game's own DLC places.
+constexpr bool OwnId(uint32_t id) { return kAnthology && id >= 70 && id < 322; }
+
+// ... and he is there as a downloaded one now, as sub_825B7660 asks: the disc list first, then the record's +257.
+bool OwnIn(const uint8_t* base, uint32_t id) {
+  constexpr uint32_t kDiscList = 0x82DACA40, kDiscCount = 80, kRecords = 0x82E407C0, kRecordSize = 260, kDownloaded = 257;
+  if (!OwnId(id) || Index(id) < 0) return false;
+  const uint32_t index = RosterIndex(base, id);
+  if (index >= 512 || !base[RosterEntry(kRecords, kRecordSize, index) + kDownloaded]) return false;
+  for (uint32_t i = 0; i < kDiscCount; ++i)
+    if ((uint32_t(base[kDiscList + i * 2]) << 8 | base[kDiscList + i * 2 + 1]) == id) return false;
+  return true;
 }
+
+// What the file calls an entry: a mod's folder, "#<id>" for the Anthology's own.
+std::string Key(uint32_t id) { return OwnId(id) ? fmt::format("#{}", id) : SuperstarModFolder(id).substr(0, 255); }
 
 // The entries' start: (start - (P + 16)) a multiple of 8, so 24k can reach it (moved if P moves).
 uint32_t Entries(uint8_t* base, uint32_t p) {
@@ -102,6 +128,7 @@ void Fresh(uint8_t* base, uint32_t p, uint8_t* ent) {
   g_fresh = true;
   const uint32_t off = at4 > at0 ? 4 : 0;
   for (size_t i = 0; i < g_ids.size(); ++i) {
+    if (OwnId(g_ids[i])) continue;  // (the Anthology's: the game's own start data, zeros too)
     uint8_t* e = ent + i * kEntrySize;
     if (std::any_of(e, e + kEntrySize, [](uint8_t c) { return c != 0; })) continue;
     const uint16_t v[4] = {500, 600, 600, 0};
@@ -117,6 +144,33 @@ fs::file_time_type SaveTime() {
   return ec ? fs::file_time_type{} : t;
 }
 
+// The Anthology's own as the save holds them - where the game kept them before the side table: the entry at P + 16 +
+// 24 * id, a pair at sub_825AD850's index. Those bytes were others' too, so a number no ranking can have (points past
+// sub_825AE3D0's 998, a stored rating past the champion's 1000) is 0; what else got mixed can't be told apart.
+int FromSave(uint8_t* base, uint32_t p, uint8_t* ent, uint8_t* rows) {
+  const uint8_t* b = base + p;
+  const auto pair = [&](int place_a, int place_b) -> uint8_t {
+    if (place_a == place_b) return 0;  // (the two in one place had no friendship with each other)
+    const int lo = std::min(place_a, place_b), hi = std::max(place_a, place_b);
+    const int index = lo * (299 - lo) / 2 + hi - 1;
+    return index >= 0 && index < kPairTable ? b[kRivalry + index] : 0;
+  };
+  int n = 0;
+  for (size_t i = 0; i < g_ids.size(); ++i) {
+    if (!OwnIn(base, g_ids[i])) continue;
+    ++n;
+    const int place = int(g_ids[i]);  // (a downloaded superstar's place: his id)
+    uint8_t* e = ent + i * kEntrySize;
+    std::memcpy(e, b + kEntries + uint32_t(place) * kEntrySize, kEntrySize);
+    for (uint32_t k = 0; k < kEntrySize; k += 2)
+      if ((uint32_t(e[k]) << 8 | e[k + 1]) > (k < 8 ? 998u : 1000u)) e[k] = e[k + 1] = 0;
+    for (uint32_t c = 0; c < kPlaces; ++c) rows[i * kRow + c] = pair(place, int(c));
+    for (size_t j = i + 1; j < g_ids.size(); ++j)
+      if (OwnIn(base, g_ids[j])) rows[i * kRow + kPlaces + j] = pair(place, int(g_ids[j]));
+  }
+  return n;
+}
+
 // ---- the file: "SVRUNIV1", u32 n, per mod: u8 name length + folder, 24 entry bytes, 150 place bytes, then the
 // mod-mod bytes: n x n (row i, column j; i < j used)
 void Write(uint8_t* base) {
@@ -126,17 +180,20 @@ void Write(uint8_t* base) {
   const uint8_t* ent = base + Entries(base, p);
   const uint8_t* rows = base + g_rows;
   std::string out = "SVRUNIV1";
-  const uint32_t n = uint32_t(g_ids.size());
+  std::vector<uint32_t> in;  // (the side indexes written: all the mods; of the Anthology's own the ones there)
+  for (uint32_t i = 0; i < g_ids.size(); ++i)
+    if (!OwnId(g_ids[i]) || OwnIn(base, g_ids[i])) in.push_back(i);
+  const uint32_t n = uint32_t(in.size());
   out.append(reinterpret_cast<const char*>(&n), 4);
-  for (uint32_t i = 0; i < n; ++i) {
-    const std::string f = SuperstarModFolder(g_ids[i]).substr(0, 255);
+  for (const uint32_t i : in) {
+    const std::string f = Key(g_ids[i]);
     out += char(f.size());
     out += f;
     out.append(reinterpret_cast<const char*>(ent + i * kEntrySize), kEntrySize);
     out.append(reinterpret_cast<const char*>(rows + i * kRow), kPlaces);
   }
-  for (uint32_t i = 0; i < n; ++i)
-    for (uint32_t j = 0; j < n; ++j) out += char(rows[i * kRow + kPlaces + j]);
+  for (const uint32_t i : in)
+    for (const uint32_t j : in) out += char(rows[i * kRow + kPlaces + j]);
   const fs::path tmp = g_file.string() + ".tmp";
   {
     std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
@@ -149,12 +206,22 @@ void Write(uint8_t* base) {
   std::error_code ec;
   fs::rename(tmp, g_file, ec);
   if (ec) REXLOG_WARN("[svr2011] universe mods: {} couldn't be replaced ({})", g_file.string(), ec.message());
-  else REXLOG_INFO("[svr2011] universe mods: {} mods' Universe data saved", n);
+  else REXLOG_INFO("[svr2011] universe mods: {} {} Universe data saved", n, kAnthology ? "own superstars'" : "mods'");
 }
 
 void Read(uint8_t* base) {
   Clear();
+  const uint32_t p = P(base);
+  uint8_t* ent = base + (p ? Entries(base, p) : g_entries + g_shift);
+  uint8_t* rows = base + g_rows;
+  // (the Anthology's own: what the save holds first, then the file's over it - so an id the file doesn't have keeps
+  // the save's)
+  const int own = kAnthology && p ? FromSave(base, p, ent, rows) : 0;
   std::ifstream in(g_file, std::ios::binary);
+  if (!in && kAnthology) {
+    REXLOG_INFO("[svr2011] universe mods: no {} - {} own superstars start with what the save has for them", g_file.filename().string(), own);
+    return;
+  }
   if (!in) {
     REXLOG_INFO("[svr2011] universe mods: no {} - the mods start fresh in this Universe", g_file.filename().string());
     return;
@@ -168,12 +235,13 @@ void Read(uint8_t* base) {
   }
   std::memcpy(&n, t.data() + at, 4);
   at += 4;
-  const uint32_t p = P(base);
-  uint8_t* ent = base + (p ? Entries(base, p) : g_entries + g_shift);
-  uint8_t* rows = base + g_rows;
+  if (n > 4096) {  // (never one of ours)
+    REXLOG_WARN("[svr2011] universe mods: {} says {} entries", g_file.string(), n);
+    return;
+  }
   std::vector<int> to(n, -1);  // the file's mod i -> its side index now (by folder)
   std::map<std::string, int> by;
-  for (size_t i = 0; i < g_ids.size(); ++i) by[SuperstarModFolder(g_ids[i])] = int(i);
+  for (size_t i = 0; i < g_ids.size(); ++i) by[Key(g_ids[i])] = int(i);
   int kept = 0;
   for (uint32_t i = 0; i < n; ++i) {
     if (at >= t.size()) {
@@ -199,7 +267,7 @@ void Read(uint8_t* base) {
     for (uint32_t i = 0; i < n; ++i)
       for (uint32_t j = 0; j < n; ++j) {
         const uint8_t v = uint8_t(t[at + i * n + j]);
-        if (!v || to[i] < 0 || to[j] < 0 || to[i] == to[j]) continue;
+        if (i >= j || to[i] < 0 || to[j] < 0 || to[i] == to[j]) continue;  // (a 0 too: it goes over the save's)
         const int lo = std::min(to[i], to[j]), hi = std::max(to[i], to[j]);
         rows[lo * kRow + kPlaces + hi] = v;
       }
@@ -211,13 +279,14 @@ void Read(uint8_t* base) {
 void InstallUniverseMods(rex::memory::Memory* memory, const fs::path& saves) {
   g_memory = memory;
   g_save = saves / "SaveData.dat";
-  g_file = saves / ".universe" / "mods.bin";
+  // (the Anthology's own file: a Saves folder that came from the port with mods keeps its mods.bin as it is)
+  g_file = saves / ".universe" / (kAnthology ? "anthology.bin" : "mods.bin");
   {  // (2.1.2 test builds kept it as Saves\SaveData.universe_mods.bin - moved, and the save header the saves layer
      // made for it removed)
     std::error_code ec;
     fs::create_directories(g_file.parent_path(), ec);
     const fs::path old = saves / "SaveData.universe_mods.bin";
-    if (fs::is_regular_file(old, ec)) {
+    if (!kAnthology && fs::is_regular_file(old, ec)) {
       if (!fs::exists(g_file, ec)) fs::rename(old, g_file, ec);
       if (!ec) fs::remove(old, ec);
       for (const char* x : {".header", ".png", ".file"}) fs::remove(saves / ".info" / ("SaveData.universe_mods.bin" + std::string(x)), ec);
@@ -225,10 +294,15 @@ void InstallUniverseMods(rex::memory::Memory* memory, const fs::path& saves) {
     }
   }
   g_ids = SuperstarModIds(false);  // (not the host's fetched ones)
+  for (uint32_t id = 0; id < 322; ++id)
+    if (OwnId(id) && std::find(g_ids.begin(), g_ids.end(), id) == g_ids.end()) g_ids.push_back(id);
   if (g_ids.size() > kMax) {
     REXLOG_WARN("[svr2011] universe mods: {} mods - the first {} take part in Universe", g_ids.size(), kMax);
     g_ids.resize(kMax);
   }
+  g_index.fill(0);
+  for (size_t i = 0; i < g_ids.size(); ++i)
+    if (g_ids[i] < g_index.size()) g_index[g_ids[i]] = int16_t(i + 1);
   g_entries = memory->SystemHeapAlloc(kMax * kEntrySize + 8);
   g_rows = memory->SystemHeapAlloc(kMax * kRow);
   g_shift = 0;
@@ -240,6 +314,8 @@ void InstallUniverseMods(rex::memory::Memory* memory, const fs::path& saves) {
 }
 
 bool UniverseModIn(uint32_t id) { return g_entries && Index(id) >= 0; }
+
+bool UniverseOwnIn(const uint8_t* base, uint32_t id) { return kAnthology && g_entries && g_rows && OwnIn(base, id); }
 
 int64_t UniverseModPlace(uint8_t* base, uint32_t id) {
   const int i = Index(id);
@@ -266,7 +342,8 @@ int64_t UniverseModPair(uint8_t* base, uint32_t table, uint32_t a, int64_t place
       REXLOG_INFO("[svr2011] universe mods: rivalry working copy at {:08X} - its mod pairs use the side table", table);
     }
   }
-  const int ia = Index(a), ib = Index(b);
+  const auto side = [&](uint32_t id) { return OwnId(id) && !OwnIn(base, id) ? -1 : Index(id); };
+  const int ia = side(a), ib = side(b);
   int row = -1;
   uint32_t col = 0;
   if (ia >= 0 && ib >= 0) {
@@ -284,9 +361,10 @@ int64_t UniverseModPair(uint8_t* base, uint32_t table, uint32_t a, int64_t place
   return off == 0xFFFFFFFFu ? -1 : int64_t(int32_t(off));
 }
 
-void UniverseModsReset() {
+void UniverseModsReset(uint8_t* base, uint32_t block) {
+  if (block != P(base)) return;  // (the block of a save image being made: each load and save runs the reset on one)
   Clear();
-  REXLOG_INFO("[svr2011] universe mods: Universe reset - the mods' side table cleared");
+  REXLOG_INFO("[svr2011] universe mods: Universe reset - the side table cleared");
 }
 
 void UniverseModsLoaded(uint8_t* base) {

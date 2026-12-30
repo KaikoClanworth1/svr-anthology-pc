@@ -58,9 +58,10 @@ of the friendship table, and the weekly update wrote over the data behind it: a 
 335eb8, ef3bc1 and 239faf. The port gives those pairs no friendship or rivalry (superstar_mods.cpp, sub_825AD850), and
 the check that breaks teams up leaves them together (sub_825AF998). They all stay in Universe.
 
-### Universe places: two open faults (29 December 2026; read, not run)
+### Universe places: two faults, and the side table (30 December 2026; not run in a game)
 
-From the code and the saves of five reports (day 84 or 126, barely played). The guard above cures neither.
+From the code and the saves of five reports (day 84 or 126, barely played). The guard above cures neither; the side
+table below is a potential fix for both.
 
 **A. Places from 150 up.** Universe has 150 places. 108 selectable superstars have an id from 150 up as their place.
 - Friendships: the pair index `a * (299 - a) / 2 + b - 1` runs into the next rows for b >= 150. 34,546 of the 36,568
@@ -79,10 +80,30 @@ share a place with a selectable disc superstar: 105/205, 106/208, 108/219, 109/2
 119/272, 120/275, 121/276, 124/279, 129/290, 130/291, 133/294, 134/295, 136/305. They have the same points, friends and
 enemies, and no friendship with each other. The other 8 (138, 140, 141, 142, 144, 146, 148, 149) are alone in theirs.
 
-**Proposed, not started (waits for the user):** the side table of superstar mods (`universe_mods.cpp`) for the 108 and
-for the downloaded one of each of the 17 pairs, keyed by id. `SaveData.dat` keeps its format. A save without the side
-file: the present values are copied, points above 998 become 0. Values already mixed cannot be told apart. To run: an
-old save, a new one, a reset, save and load. Not read yet: what a reset fills in after clearing the tables.
+One save (the test kit's) has 12 more downloaded superstars than the others, 147 instead of 135, and two more shared
+places: Stacy Keibler (126) / Tyson Kidd (282) and Lita (128) / Vance Archer (284).
+
+**The side table (the user's yes, 30 December).** Every downloaded superstar from id 70 up who is not on the disc list
+has an entry and a row of friendships of their own in the side table of superstar mods (`src/universe_mods.cpp`,
+`UniverseOwnIn`), so the 150 places and the save's pair table are left to the disc's, the created and the DLC (50-69)
+superstars. `sub_825B7660`, `sub_825AD850` and Extra Universe's rankings go through it.
+- File: `Saves\.universe\anthology.bin`, keyed by id, written about a second after `SaveData.dat`. A `mods.bin` there (a
+  Saves folder from the port with mods) is neither read nor changed. `SaveData.dat` keeps its format.
+- A save without the file: what the save holds for them is copied when it loads; points above 998 and stored ratings
+  above 1000 become 0. Values already mixed stay until play or a reset changes them. An id missing in the file: the same.
+- A new Universe or a reset: the table is cleared, and the game's own start loaders (`sub_825A65D8` points,
+  `sub_825A66F8` friendships) fill it, since both ask for the place. 99 of them have no starting points in his data.
+- The reset clears it only when it runs on the live Universe block. Each load and save also makes a new save image and
+  runs the reset on that (`sub_824885F8`), which used to clear the live side table.
+- Installing Yumboy11's saves again (PC and Android) or importing a `SaveData.dat` (Android) deletes the file: it
+  belonged to the replaced save.
+- Limits: progress of these superstars made with this version isn't there in an older version, or if only
+  `SaveData.dat` is copied. After playing in an older version, the file still has its own, earlier values.
+
+Checked with the real `universe_mods.cpp` in a small test program on three players' saves and a test save: every entry and all
+37,128 (40,470) pairs have bytes of their own, the copy matches the save, written and read back the same, a save
+image's reset leaves it, a cut or foreign file is refused. To run in a game: an old save, a new one, a reset, save and
+load, a played Monday.
 
 ## Not redone (yet)
 

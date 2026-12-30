@@ -28,9 +28,14 @@ int64_t UniverseModPair(uint8_t* base, uint32_t table, uint32_t a, int64_t place
                         bool working_copy = false);
 // Whether a mod has a Universe entry.
 bool UniverseModIn(uint32_t id);
+// SvR Anthology: a superstar of its own who lives in the side table - marked as downloaded, and the place the game would
+// give him (his id) is past the 150 or a disc superstar's too. UniverseModPlace / UniverseModPair take him as a mod.
+// False in the port without the Anthology.
+bool UniverseOwnIn(const uint8_t* base, uint32_t id);
 // After Universe's reset (sub_825B6C60) and after a save is loaded (sub_8257A218): the side table cleared / read
-// from its file (a save without one: cleared).
-void UniverseModsReset();
+// from its file (a save without one: cleared; the Anthology's own: what the save has for them). `block`: the Universe
+// block the reset ran on - only the live one's (P) clears the table.
+void UniverseModsReset(uint8_t* base, uint32_t block);
 void UniverseModsLoaded(uint8_t* base);
 // Once a frame: the game wrote SaveData.dat -> the side table written beside it (tmp + rename).
 void UniverseModsTick(uint8_t* base);

@@ -169,6 +169,8 @@ final class Stfs {
         dlc.mkdirs();
         int[] n = new int[3];
         scan(src, saves, 0, n);
+        // (the Universe data beside the replaced save - src/universe_mods.cpp - isn't the new save's)
+        if (n[0] > 0) new File(saves, ".universe/anthology.bin").delete();
         for (File f : list) {
             if (!f.isFile() || f.length() < 0x348) continue;
             byte[] head = new byte[0x348];
